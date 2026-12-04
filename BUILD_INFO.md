@@ -1,3 +1,56 @@
+## Build 2026-12-04: los chats se ponen al día tras días cerrada + sincronización 24/7
+
+**Qué se pidió:** «cuando dejo de abrir la app unos 2 días, no me vuelve a
+actualizar las conversaciones con clientes ni nada; la idea es que se esté
+actualizando en tiempo real».
+
+**Causa raíz (3 agujeros que se combinaban):**
+
+1. **Chatwoot ignora `per_page`** en `/conversations/{id}/messages` (su
+   `MessageFinder` da como máximo los últimos **20** sin cursor). El código
+   pedía 40/100 y creía traerlos: tras 2 días, lo acumulado más allá de 20
+   mensajes **no se recuperaba nunca**.
+2. **La pasada de puesta al día podía pasar los 60 s de Vercel** → 504 → el
+   dashboard no refrescaba y la siguiente pasada repetía el trabajo enorme.
+3. **Android no siempre dispara `visibilitychange`** al volver de un sueño
+   largo, y el websocket de Supabase podía quedar cerrado sin reconectar.
+   Y con la app cerrada, si el webhook directo no estaba puesto, nadie
+   escribía en Supabase.
+
+### Arreglo
+
+- **`src/lib/sync-chatwoot.ts`**: nuevo `traerMensajesCw` con cursor
+  **`after=<último id guardado>`** (páginas de 100 hasta alcanzar, máx. 6 por
+  pasada) y retroceso con `before` en modo `completa`. Las pasadas tienen
+  **presupuesto de 45 s** (`presupuestoMs`, param `?presupuesto=` en la ruta):
+  cortan limpiamente y devuelven **`pendientes`** en vez de morir con 504.
+  El modo rápido cuenta los chats con novedades que no cupieron en los 8.
+- **`src/app/page.tsx`**: si una pasada reporta `pendientes`, se encadena
+  otra a los 1,5 s (tope 40) hasta ponerse al día. Al volver a la app se
+  escuchan **`resume` (Capacitor), `focus` y `online`** además de
+  `visibilitychange` (debounce 2 s) y se reconecta el realtime si quedó
+  cerrado.
+- **`servidor/docker-compose.yml`**: servicio **`sync-cron`** — sondeo delta
+  cada 30 s + pasada normal cada 10 min, 24/7, aunque la app esté cerrada
+  (`docker compose up -d sync-cron` en el VPS).
+- **`vercel.json`**: cron diario de reparación (`completa=1&max=30`,
+  compatible con el plan gratis) como red de seguridad.
+- **Pruebas**: `scripts/prueba-sincronizacion-rapida.mjs` — el mock ahora
+  imita el `MessageFinder` real (20 sin cursor / 100 con `after`), corregido
+  un bug del mock (`convId` sin definir) y agregadas pruebas de backfill de
+  120 mensajes y del presupuesto: **34 comprobaciones OK**. `esbuild` quedó
+  como devDependency (la prueba antes se saltaba en silencio sin él).
+- **Docs**: `SINCRONIZACION-CHATWOOT.md` (sección 2026-12-04 con la tabla de
+  capas y los pasos de activación) y `servidor/README.md` (sync-cron).
+
+**Para activar:** merge → Vercel despliega solo; en el VPS
+`docker compose up -d sync-cron`; verificar que el webhook directo de
+Chatwoot esté puesto (es el camino instantáneo, <1 s). El botón 🔄 diagnostica
+qué eslabón falla (QR de Evolution caducado sigue siendo la causa típica de
+que el WhatsApp Personal deje de recibir).
+
+---
+
 ## Build 2026-11-10 (v1.3.7): el buscador busca en todo el CRM y dice dónde está el contacto
 
 **Qué se pidió:** que el buscador no busque solo en la categoría que está

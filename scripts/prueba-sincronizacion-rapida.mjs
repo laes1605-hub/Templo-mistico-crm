@@ -3,9 +3,13 @@
  * Simula fetch: Chatwoot (1 conversación abierta con actividad reciente) y
  * PostgREST de Supabase (mapa de conversaciones, dedupe de mensajes, etc.).
  *
- * Corre:  node --conditions=import scripts/prueba-sincronizacion-rapida.mjs  (tras compilar TS)
- * Este archivo usa el TS compilado on-the-fly vía esbuild si está disponible;
- * si no, se salta. Ver prueba() abajo.
+ * Corre:  node scripts/prueba-sincronizacion-rapida.mjs
+ * Compila el TS on-the-fly con esbuild (devDependency del repo).
+ *
+ * El mock de Chatwoot imita su MessageFinder real: el endpoint de mensajes
+ * IGNORA per_page; sin cursor devuelve los últimos 20, con ?after=<id> hasta
+ * 100 (ascendente) y con ?before=<id> los 20 anteriores. Así se prueba de
+ * verdad la recuperación de lo acumulado tras días con la app cerrada.
  */
 import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -149,8 +153,11 @@ globalThis.fetch = async (urlRaw, init = {}) => {
       const idsQ = url.searchParams.get("chatwoot_message_id");
       if (idsQ && idsQ.startsWith("in.")) {
         const ids = idsQ.slice(4, -1).split(",");
-        rows = estado.mensajes.filter((m) => ids.includes(String(m.chatwoot_message_id)) && m.conversacion_id === convId);
+        const convId = convIdParam ? convIdParam.replace("eq.", "") : null;
+        rows = estado.mensajes.filter((m) => ids.includes(String(m.chatwoot_message_id)) && (!convId || m.conversacion_id === convId));
       }
+      const limite = Number(url.searchParams.get("limit") || 0);
+      if (limite > 0) rows = rows.slice(0, limite);
       return Resp(200, rows);
     }
     if (url.pathname === "/rest/v1/rpc/sincronizar_no_leidos") return Resp(200, null);
@@ -168,8 +175,16 @@ globalThis.fetch = async (urlRaw, init = {}) => {
   }
   const msgs = url.pathname.match(/\/conversations\/(\d+)\/messages$/);
   if (msgs) {
-    const pool = { 77: estado.mensajesCw77, 78: estado.mensajesCw78, 80: estado.mensajesCw80 };
-    return Resp(200, { payload: pool[msgs[1]] || [] });
+    const pool = { 77: estado.mensajesCw77, 78: estado.mensajesCw78, 80: estado.mensajesCw80 }[msgs[1]] || [];
+    // MessageFinder de Chatwoot (verificado en su código): per_page se ignora.
+    const ordenado = pool.slice().sort((a, b) => a.id - b.id);
+    const after = Number(url.searchParams.get("after") || 0);
+    const before = Number(url.searchParams.get("before") || 0);
+    let rows;
+    if (after) rows = ordenado.filter((m) => m.id > after).slice(0, 100);      // asc, máx. 100
+    else if (before) rows = ordenado.filter((m) => m.id < before).slice(-20);  // 20 previos
+    else rows = ordenado.slice(-20);                                           // últimos 20
+    return Resp(200, { payload: rows });
   }
   return Resp(404, {});
 };
@@ -345,6 +360,59 @@ check(
   "diagnóstico: la sync Chatwoot → Supabase queda verificada (al día)",
   diag.hallazgos.some((h) => h.paso.includes("Sincronizaci\u00f3n") && h.estado === "ok"),
   JSON.stringify(diag.hallazgos)
+);
+
+// ============ 9) Backfill tras DÍAS con la app cerrada (>20 mensajes) ============
+// Chatwoot ignora per_page: sin cursor sólo entrega los últimos 20 y el resto
+// se perdía para siempre. Con el cursor `after` deben llegar TODOS los
+// acumulados (120 nuevos → páginas de 100 + 20).
+const base78 = nowSec + 1000;
+for (let i = 1; i <= 120; i++) {
+  estado.mensajesCw78.push({ id: 1000 + i, message_type: 0, content: `acumulado ${i}`, created_at: base78 + i, private: false, attachments: null });
+}
+estado.conversacionesCw[1].last_non_activity_message_at = base78 + 120;
+estado.conversacionesCw[1].last_activity_at = base78 + 120;
+estado.llamadas.length = 0;
+r = await mod.sincronizarTodo({});
+check(
+  "backfill: recupera los 120 mensajes acumulados (no sólo los últimos 20)",
+  r.mensajes_nuevos === 120,
+  JSON.stringify(r)
+);
+check(
+  "backfill: el primero y el último del acumulado quedaron guardados",
+  Boolean(estado.mensajes.find((m) => m.chatwoot_message_id === "1001")) &&
+    Boolean(estado.mensajes.find((m) => m.chatwoot_message_id === "1120"))
+);
+check(
+  "backfill: paginó con el cursor after (2 páginas)",
+  estado.llamadas.filter((l) => l.path.includes("/conversations/78/messages") && l.path.includes("after=")).length === 2,
+  JSON.stringify(estado.llamadas.filter((l) => l.path.includes("/messages")).map((l) => l.path))
+);
+check(
+  "backfill: el resumen de la conversación apunta al último mensaje",
+  estado.conversaciones.find((c) => c.id === "conv-2").ultimo_mensaje === "acumulado 120",
+  JSON.stringify(estado.conversaciones.find((c) => c.id === "conv-2"))
+);
+
+// ============ 10) Presupuesto de tiempo: corta limpio y reporta pendientes ============
+// Con mucho acumulado la pasada no debe morir con un 504 de Vercel: corta a
+// tiempo, devuelve JSON válido con `pendientes` y la siguiente pasada completa.
+estado.mensajesCw77.push({ id: 906, message_type: 0, content: "nuevo tras presupuesto", created_at: nowSec + 500, private: false, attachments: null });
+estado.conversacionesCw[0].last_non_activity_message_at = nowSec + 500;
+estado.conversacionesCw[0].last_activity_at = nowSec + 500;
+r = await mod.sincronizarTodo({ presupuestoMs: 0 });
+check(
+  "presupuesto: no procesa nada y lo reporta como pendiente",
+  r.mensajes_nuevos === 0 && r.pendientes >= 1,
+  JSON.stringify(r)
+);
+check("presupuesto: la pasada sigue siendo ok (respuesta válida, sin 504)", r.ok === true, JSON.stringify(r));
+r = await mod.sincronizarTodo({});
+check(
+  "presupuesto: la siguiente pasada completa el pendiente (inserta 906)",
+  Boolean(estado.mensajes.find((m) => m.chatwoot_message_id === "906")) && r.pendientes === 0,
+  JSON.stringify(r)
 );
 
 console.log(fallos === 0 ? "\n🎉 TODO OK" : `\n💥 ${fallos} fallo(s)`);

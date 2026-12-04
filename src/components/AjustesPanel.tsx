@@ -277,7 +277,7 @@ export default function AjustesPanel({ onClose }: { onClose: () => void }) {
     }
     setNotifPref(true);
     setNotifs(true);
-    notify("🔮 Templo Místico CRM", "Las notificaciones están activadas ✓", "test");
+    notify("Templo Místico CRM", "Las notificaciones están activadas ✓", "test");
   }
 
   const modos: { id: ThemeMode; label: string; icon: any }[] = [

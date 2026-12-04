@@ -49,9 +49,12 @@ import {
   ubicacionDeConversacion,
 } from "../lib/buscador-global";
 import {
+  getNotifPref,
   initializeNotificationChannels,
+  isNative,
   NOTIFICATION_CHANNELS,
   notify,
+  reproducirPopAviso,
   scheduleFollowUpReminders,
   scheduleTaskReminders,
 } from "../lib/notifications";
@@ -60,12 +63,19 @@ import {
   CheckCircle2, Clock, Plus, Ban, Settings, Edit2, Trash2, ArrowUp, ArrowDown,
   ChevronsUp, ChevronsDown,
   Wallet, Target, TrendingDown, Award, Calendar, Shield, X,
-  Mic, Paperclip, ArrowLeft, Info, ListTodo, CheckSquare, Square, MailOpen,
-  Sparkles, Play, Pause, RefreshCw, Stethoscope, Image as ImageIcon, ChevronDown, ChevronRight, ChevronLeft, Download,
-  Archive, ArchiveRestore, Search, AlertTriangle, GitBranch, Check, Zap, Type,
+  Mic, Paperclip, ArrowLeft, Info, ListTodo, CheckSquare, Square,
+  Sparkles, Play, Pause, RefreshCw, Stethoscope, Image as ImageIcon, ChevronDown, ChevronRight, Download,
+  Archive, ArchiveRestore, Search, AlertTriangle, GitBranch, Check, CheckCheck, Zap, Type,
   StickyNote, FileText, Coins, Globe, Percent, Save, Eye, EyeOff, Palette, Power, User, Landmark, UserPlus,
-  PhoneCall, BellRing, Video
+  PhoneCall, BellRing, Video, Moon
 } from "lucide-react";
+import PanelCategorias, {
+  CAT_TODOS as CATEGORIA_TODOS,
+  CAT_POR_LEER as CATEGORIA_POR_LEER,
+  CAT_EN_SEGUIMIENTO as CATEGORIA_EN_SEGUIMIENTO,
+  CAT_ARCHIVADOS as CATEGORIA_ARCHIVADOS,
+} from "../components/PanelCategorias";
+import NotificacionChat, { type AvisoChat } from "../components/NotificacionChat";
 
 // Normaliza estados antiguos o con sufijo _templo al pipeline unificado
 // VALIDACION POR NOMBRE: Luna trabaja en "Nuevo Lead" y "Datos" por nombre visible
@@ -192,13 +202,11 @@ function lineasResumenChatwoot(chatwoot: ResumenEliminacion["chatwoot"]): string
 }
 
 export default function CRMApp() {
-  // Subcategorías especiales de chats:
+  // Subcategorías especiales de chats (claves compartidas con PanelCategorias):
+  // - Todos: todos los chats activos sin importar la etapa
   // - Por leer: chats con mensajes sin leer
   // - En seguimiento: clientes con check activo pendientes para hoy (corte 8:00 AM)
   // - Archivados: subcategoría para chats archivados (ya no es pestaña separada)
-  const CATEGORIA_POR_LEER = "__por_leer__";
-  const CATEGORIA_EN_SEGUIMIENTO = "__en_seguimiento__";
-  const CATEGORIA_ARCHIVADOS = "__archivados__";
 
   // Hora de corte diaria para la subcategoría En seguimiento (8:00 AM)
   function getHoraCorteSeguimiento(): Date {
@@ -220,7 +228,9 @@ export default function CRMApp() {
   }
 
   const [tab, setTab] = useState<"chats" | "pipeline" | "cartera" | "tareas" | "ads" | "cerebro">("chats");
-  const subcatScrollRef = useRef<HTMLDivElement>(null);
+  // Aviso flotante estilo WhatsApp del último mensaje entrante (solo web: en
+  // la APK el heads-up nativo ya cumple esa función).
+  const [avisoChat, setAvisoChat] = useState<AvisoChat | null>(null);
   
   const [conversaciones, setConversaciones] = useState<any[]>([]);
   const [selectedConv, setSelectedConv] = useState<any | null>(null);
@@ -614,6 +624,7 @@ export default function CRMApp() {
   // Si la subcategoría de chat seleccionada no existe en el pipeline, volver a nuevo_lead
   useEffect(() => {
     if (
+      chatCategoria === CATEGORIA_TODOS ||
       chatCategoria === CATEGORIA_POR_LEER ||
       chatCategoria === CATEGORIA_EN_SEGUIMIENTO ||
       chatCategoria === CATEGORIA_ARCHIVADOS ||
@@ -626,27 +637,7 @@ export default function CRMApp() {
     }
   }, [chatCategoria, pipelineEtapas]);
 
-  // La subcategoría activa siempre queda a la vista en el carrusel. Hace falta
-  // cuando la bandeja cambia de subcategoría sin tocar un chip (al abrir un
-  // resultado del buscador global, que puede vivir en otra etapa) y cuando el
-  // carrusel vuelve a mostrarse: al regresar del chat a la lista en el teléfono
-  // o al volver a la pestaña Chats.
-  const subcatVistaRef = useRef<{ categoria: string; tab: string; chatAbierto: boolean } | null>(null);
   const hayChatAbierto = selectedConv !== null;
-  useEffect(() => {
-    const previo = subcatVistaRef.current;
-    subcatVistaRef.current = { categoria: chatCategoria, tab, chatAbierto: hayChatAbierto };
-    if (!previo || tab !== "chats") return;
-    const cambioCategoria = previo.categoria !== chatCategoria;
-    const volvioElCarrusel = previo.tab !== "chats" || (previo.chatAbierto && !hayChatAbierto);
-    if (!cambioCategoria && !volvioElCarrusel) return;
-    // Sin cancelar en la limpieza: si en esos milisegundos cambia otra cosa, el
-    // centrado igual se hace, y siempre sobre la subcategoría vigente.
-    setTimeout(() => {
-      const actual = subcatVistaRef.current;
-      if (actual && actual.tab === "chats") centrarSubcat(actual.categoria);
-    }, 60);
-  }, [chatCategoria, tab, hayChatAbierto]);
 
   // Al volver a la app con un chat abierto, ese chat cuenta como revisado
   useEffect(() => {
@@ -787,13 +778,28 @@ export default function CRMApp() {
         let preview = msg.contenido || "";
         if (msg.tipo_contenido === "audio" || /\[audio\]|\[nota_de_voz\]/i.test(preview)) preview = "🎤 Nota de voz";
         else if (msg.tipo_contenido === "imagen") preview = "📷 Imagen";
+        else if (msg.tipo_contenido === "video") preview = "📹 Video";
         if (preview.length > 90) preview = preview.slice(0, 90) + "…";
+        // Notificación con formato WhatsApp: nombre del contacto como título,
+        // vista previa como cuerpo y su foto como icono (web).
         notify(
-          `💬 ${nombre}`,
+          nombre,
           preview || "Mensaje nuevo",
           `msg-${msg.conversacion_id}`,
           NOTIFICATION_CHANNELS.MESSAGES,
+          { icon: conv?.clientes?.foto_url || null },
         );
+        // Heads-up dentro de la app (solo web: la APK ya muestra el heads-up
+        // nativo). Suena el "pop" corto si los avisos están activados.
+        if (!isNative() && abierta) {
+          setAvisoChat({
+            id: conv?.id || msg.conversacion_id,
+            nombre,
+            preview: preview || "Mensaje nuevo",
+            fotoUrl: conv?.clientes?.foto_url || null,
+          });
+          if (getNotifPref()) reproducirPopAviso();
+        }
         // El adjunto acaba de entrar en Chatwoot: se copia a Storage YA, en
         // segundo plano, para que cuando el operador abra el chat el audio ya
         // esté en el CDN y suene al instante (antes esperaba 15-20 s al proxy).
@@ -3375,6 +3381,8 @@ export default function CRMApp() {
   function convPerteneceACategoria(conv: any, categoria: string): boolean {
     const esSpam = conv?.clientes?.es_spam === true;
     const isArchivada = conv?.archivada === true;
+    // 💬 Todos: la bandeja completa de chats activos (sin spam ni archivados)
+    if (categoria === CATEGORIA_TODOS) return !esSpam && !isArchivada;
     // 📬 Por leer
     if (categoria === CATEGORIA_POR_LEER) return !esSpam && !isArchivada && conv?.no_leidos > 0;
     // 🔔 En seguimiento
@@ -3397,9 +3405,10 @@ export default function CRMApp() {
     setContactoGuardado(null);
     setContactoEnTelefono(null);
     setLlamandoWhatsApp(false);
-    // Al abrir un chat, mantener la subcategoría si estamos en Por leer, En seguimiento o Archivados
+    // Al abrir un chat, mantener la carpeta si estamos en Todos, Por leer, En seguimiento o Archivados
     const esSpamCliente = conv.clientes?.es_spam === true;
     const enListaEspecial =
+      chatCategoria === CATEGORIA_TODOS ||
       chatCategoria === CATEGORIA_POR_LEER ||
       chatCategoria === CATEGORIA_EN_SEGUIMIENTO ||
       chatCategoria === CATEGORIA_ARCHIVADOS;
@@ -4563,42 +4572,20 @@ export default function CRMApp() {
     }
   }
 
-  // Lleva el chip de una subcategoría al centro del carrusel. Mueve SOLO el
-  // carrusel (no usa scrollIntoView): con el teclado abierto en el teléfono no
-  // debe desplazarse nada más de la pantalla.
-  function centrarSubcat(clave: string) {
-    const carrusel = subcatScrollRef.current;
-    if (!carrusel || typeof carrusel.scrollTo !== "function") return;
-    const chip = Array.from(carrusel.querySelectorAll<HTMLElement>("[data-cat]")).find(
-      (el) => el.dataset.cat === clave
-    );
-    if (!chip) return;
-    const cajaCarrusel = carrusel.getBoundingClientRect();
-    // Sin ancho = la lista está oculta (chat abierto en el teléfono): se centra
-    // cuando vuelva a mostrarse.
-    if (cajaCarrusel.width === 0) return;
-    const cajaChip = chip.getBoundingClientRect();
-    const destino =
-      carrusel.scrollLeft + (cajaChip.left - cajaCarrusel.left) - (cajaCarrusel.width - cajaChip.width) / 2;
-    carrusel.scrollTo({ left: Math.max(0, destino), behavior: "smooth" });
-  }
-
-  // Desplazamiento suave y selección de subcategorías
+  // Selección de carpetas del panel lateral. El panel se encarga solo de
+  // mantener visible la carpeta activa (scroll vertical, no carrusel).
   function selectSubcat(clave: string) {
-    // Tocar una subcategoría cierra el buscador global y muestra esa lista.
+    // Tocar una carpeta cierra el buscador global y muestra esa lista.
     if (searchChats) setSearchChats("");
     setChatCategoria(clave);
-    setTimeout(() => centrarSubcat(clave), 50);
   }
 
-  function scrollSubcat(dir: "left" | "right") {
-    if (subcatScrollRef.current) {
-      const scrollAmount = 220;
-      subcatScrollRef.current.scrollBy({
-        left: dir === "left" ? -scrollAmount : scrollAmount,
-        behavior: "smooth",
-      });
-    }
+  // Tocar el aviso flotante de un mensaje abre su conversación (como WhatsApp).
+  function abrirDesdeAviso(aviso: AvisoChat) {
+    setAvisoChat(null);
+    setTab("chats");
+    const conv = conversacionesRef.current.find((c) => c.id === aviso.id);
+    if (conv) void selectConversation(conv, { ubicar: true });
   }
 
   // ===================== ADMIN SALDOS =====================
@@ -4622,6 +4609,16 @@ export default function CRMApp() {
     return (c.no_leidos || 0) > 0;
   });
   const totalMensajesPorLeer = conversacionesPorLeer.reduce((s, c) => s + (c.no_leidos || 0), 0);
+
+  // Carpeta "Todos": chats activos sin importar la etapa (sin spam ni archivados).
+  const totalTodos = conversaciones.filter((c) => !(c as any).archivada && c.clientes?.es_spam !== true).length;
+
+  // Título de la pestaña con el contador de no leídos, como WhatsApp Web:
+  // "(3) Templo Místico - CRM". Solo cuenta mensajes, no chats.
+  useEffect(() => {
+    const base = "Templo Místico - CRM";
+    document.title = totalMensajesPorLeer > 0 ? `(${totalMensajesPorLeer}) ${base}` : base;
+  }, [totalMensajesPorLeer]);
 
   // Clientes con check "En seguimiento" activo pendientes de revisar para hoy (corte 8:00 AM)
   const conversacionesEnSeguimiento = conversaciones.filter((c) => {
@@ -4710,7 +4707,7 @@ export default function CRMApp() {
     const enCartera = clienteEstaEnCartera(cliente);
     const contenido = (
       <>
-        <div className="w-12 h-12 rounded-full bg-surface border border-gray-700 flex items-center justify-center text-gray-400 font-bold overflow-hidden flex-shrink-0">
+        <div className="w-12 h-12 rounded-full bg-wa-deep flex items-center justify-center text-wa-mute font-bold overflow-hidden flex-shrink-0">
           {cliente?.foto_url
             ? <img src={cliente.foto_url} alt="" className="w-full h-full object-cover grayscale" />
             : nombre.startsWith("+")
@@ -4718,15 +4715,15 @@ export default function CRMApp() {
               : <span>{nombre.charAt(0).toUpperCase()}</span>}
         </div>
         <div className="flex-1 min-w-0">
-          <h2 className={`text-sm font-semibold truncate text-gray-300 mb-1 ${nombre.startsWith("+") ? "font-mono tracking-tight" : ""}`}>{nombre}</h2>
-          <div className="flex items-center gap-1 mb-1 flex-wrap">
-            {enCartera && <span className="text-[9px] text-gray-500">📍 Está en</span>}
-            <span className="text-[9px] px-1.5 py-0 rounded bg-gray-500/10 text-gray-300 border border-gray-600">
+          <h2 className={`text-[15px] font-medium truncate text-wa-ink mb-0.5 ${nombre.startsWith("+") ? "font-mono tracking-tight" : ""}`}>{nombre}</h2>
+          <div className="flex items-center gap-1.5 mb-0.5 flex-wrap">
+            {enCartera && <span className="text-[10px] text-wa-mute">Está en</span>}
+            <span className="text-[10px] px-1.5 py-0 rounded bg-wa-deep text-wa-mute border border-wa-line">
               {enCartera ? "CARTERA" : "SIN CHAT"}
             </span>
-            {telefono && telefono !== nombre && <span className="text-[10px] font-mono text-gray-500">{telefono}</span>}
+            {telefono && telefono !== nombre && <span className="text-[10px] font-mono text-wa-mute">{telefono}</span>}
           </div>
-          <p className="text-xs text-gray-500">
+          <p className="text-[13px] text-wa-mute">
             {enCartera
               ? "No tiene chat en la bandeja, pero debe pagos: toca para verlo en Cartera."
               : "Está registrado en el CRM, pero no tiene chat en la bandeja."}
@@ -4735,9 +4732,9 @@ export default function CRMApp() {
       </>
     );
     const clave = `cliente-sin-chat-${cliente.id}`;
-    const clases = "w-full p-4 flex items-start gap-3 text-left border-l-4 border-gray-700";
+    const clases = "w-full px-3 py-3 flex items-start gap-3 text-left";
     return enCartera ? (
-      <button key={clave} type="button" onClick={() => verClienteEnCartera(cliente)} className={`${clases} hover:bg-surfaceHover transition-colors`}>
+      <button key={clave} type="button" onClick={() => verClienteEnCartera(cliente)} className={`${clases} hover:bg-wa-hover transition-colors`}>
         {contenido}
       </button>
     ) : (
@@ -4896,37 +4893,41 @@ export default function CRMApp() {
     // vertical, 100vw es más ancho que el área visible y la app "se corría" hacia
     // la derecha, cortando el borde de la ventana del cliente.
     <div className="flex flex-col md:flex-row h-[100dvh] w-full max-w-[100vw] bg-background text-gray-200 overflow-hidden font-sans pt-[var(--safe-area-inset-top)]">
-      
+
+      {/* Aviso flotante de mensaje nuevo, estilo WhatsApp (solo web). */}
+      <NotificacionChat aviso={avisoChat} onAbrir={abrirDesdeAviso} onCerrar={() => setAvisoChat(null)} />
+
       {/* BARRA NAVEGACIÓN */}
       {/* La altura incluye la zona de gestos/navegación de Android para que el
           fondo del CRM llegue hasta el borde inferior de la pantalla. */}
-      <aside className="fixed bottom-0 w-full h-[calc(4rem_+_var(--safe-area-inset-bottom))] pb-[var(--safe-area-inset-bottom)] bg-surface border-t border-border flex flex-row items-center justify-around z-40 md:relative md:w-20 md:h-full md:pb-0 md:border-r md:border-t-0 md:flex-col md:py-6 md:justify-between">
-        <div className="hidden md:flex w-12 h-12 rounded-2xl bg-gradient-to-tr from-purple-600 to-indigo-500 items-center justify-center shadow-lg shadow-purple-900/40">
-          <span className="text-xl font-bold text-white">🔮</span>
+      <aside className="fixed bottom-0 w-full h-[calc(4rem_+_var(--safe-area-inset-bottom))] pb-[var(--safe-area-inset-bottom)] bg-wa-panel border-t border-wa-line flex flex-row items-center justify-around z-40 md:relative md:w-16 md:h-full md:pb-0 md:border-r md:border-t-0 md:flex-col md:py-5 md:justify-between">
+        <div className="hidden md:flex w-10 h-10 rounded-full bg-gradient-to-tr from-purple-600 to-indigo-500 items-center justify-center shadow-lg shadow-purple-900/40">
+          <span className="text-lg font-bold text-white">🔮</span>
         </div>
-        <nav className="flex flex-row md:flex-col gap-1 md:gap-3 w-full justify-around md:px-3 overflow-x-auto">
+        <nav className="flex flex-row md:flex-col gap-1 md:gap-2 w-full justify-around md:px-2 overflow-x-auto">
           {menuItems.map((item) => (
             <button key={item.id} onClick={() => { setTab(item.id as any); setSelectedConv(null); setShowMobileDetails(false); }}
-              className={`p-2 md:p-3.5 rounded-xl flex flex-col items-center gap-1 transition-all flex-1 md:flex-none relative ${tab === item.id ? "text-purple-400 md:bg-purple-600 md:text-white" : "text-gray-500 hover:text-gray-200"}`}>
+              title={item.label}
+              className={`p-2 md:p-3 rounded-xl flex flex-col items-center gap-1 transition-all flex-1 md:flex-none relative ${tab === item.id ? "text-wa-green md:bg-wa-active" : "text-wa-mute hover:text-wa-ink hover:bg-wa-hover"}`}>
               <item.icon className="w-5 h-5" />
-              <span className="text-[10px] font-medium">{item.label}</span>
-              {item.id === "archivados" && conversaciones.filter(c => (c as any).archivada).length > 0 && (
-                <span className="absolute -top-1 -right-1 md:top-1 md:right-1 bg-amber-600 text-white text-[9px] px-1.5 py-0.5 rounded-full font-bold">
-                  {conversaciones.filter(c => (c as any).archivada).length}
+              <span className="text-[10px] font-medium md:hidden">{item.label}</span>
+              {item.id === "chats" && totalMensajesPorLeer > 0 && (
+                <span className="absolute top-0.5 right-0.5 md:top-1 md:right-1 bg-wa-green text-wa-badge-ink text-[9px] min-w-[16px] h-4 px-1 rounded-full font-bold flex items-center justify-center">
+                  {totalMensajesPorLeer > 99 ? "99+" : totalMensajesPorLeer}
                 </span>
               )}
             </button>
           ))}
-          <button onClick={() => setShowAjustes(true)}
-            className="p-2 md:p-3.5 rounded-xl flex flex-col items-center gap-1 transition-all flex-1 md:flex-none text-gray-500 hover:text-gray-200">
+          <button onClick={() => setShowAjustes(true)} title="Apariencia y avisos"
+            className="p-2 md:p-3 rounded-xl flex flex-col items-center gap-1 transition-all flex-1 md:flex-none text-wa-mute hover:text-wa-ink hover:bg-wa-hover">
             <Palette className="w-5 h-5" />
-            <span className="text-[10px] font-medium">Tema</span>
+            <span className="text-[10px] font-medium md:hidden">Tema</span>
           </button>
         </nav>
         <div className="hidden md:flex flex-col items-center gap-3">
-          <button onClick={() => setShowAdmin(true)} className="text-gray-500 hover:text-purple-300 p-1"><Shield className="w-4 h-4" /></button>
-          <div className="flex flex-col items-center gap-1 text-[10px] text-emerald-400">
-            <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" /><span>Online</span>
+          <button onClick={() => setShowAdmin(true)} title="Administración" className="text-wa-mute hover:text-wa-ink p-1"><Shield className="w-4 h-4" /></button>
+          <div className="flex flex-col items-center gap-1 text-[10px] text-wa-green">
+            <div className="w-2 h-2 rounded-full bg-wa-green animate-pulse" /><span>Online</span>
           </div>
         </div>
       </aside>
@@ -4939,261 +4940,103 @@ export default function CRMApp() {
         {/* ================= CHATS ================= */}
         {tab === "chats" && (
           <>
-            <section className={`w-full md:w-80 border-r border-border bg-surface/50 flex-col ${selectedConv ? "hidden md:flex" : "flex"}`}>
-              <div className="p-4 border-b border-border flex flex-col gap-3 pt-6 md:pt-4">
-
-                {/* KILL SWITCH GLOBAL LUNA */}
-                <button
-                  onClick={toggleLunaGlobal}
-                  disabled={togglingLunaGlobal}
-                  className={`w-full flex items-center justify-center gap-2 py-2 rounded-xl border text-xs font-bold transition-all disabled:opacity-50 ${
-                    lunaGlobalActiva
-                      ? "bg-emerald-950/30 border-emerald-800/50 text-emerald-300 hover:bg-emerald-900/40"
-                      : "bg-red-950/40 border-red-700 text-red-300 hover:bg-red-900/50 animate-pulse"
-                  }`}
-                >
-                  <Power className={`w-4 h-4 ${togglingLunaGlobal ? "animate-spin" : ""}`} />
-                  {togglingLunaGlobal ? "Cambiando..." : lunaGlobalActiva ? "🌙 Luna Encendida (Click para Apagarla TODO)" : "⚠️ Luna APAGADA Globalmente (Click para Encender)"}
-                </button>
-
-                <div className="flex items-center justify-between">
-                  <h1 className="text-lg font-bold text-gray-100">Bandeja</h1>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className="text-xs px-2 py-0.5 rounded-full bg-purple-900/50 text-purple-300 font-medium"
-                      title={busquedaActiva ? "Resultados encontrados en todo el CRM" : "Chats en esta subcategoría"}
+            {/* Carpetas de chats: columna vertical al lado de la lista (riel
+                de iconos en pantallas chicas, expandible con nombres). */}
+            <PanelCategorias
+              etapas={pipelineEtapas}
+              categoriaActiva={chatCategoria}
+              conteosPorEtapa={conteosPorEtapa}
+              totalTodos={totalTodos}
+              totalPorLeer={conversacionesPorLeer.length}
+              totalSeguimiento={conversacionesEnSeguimiento.length}
+              totalSpam={conversacionesSpam.length}
+              totalArchivados={conversacionesArchivadas.length}
+              busquedaActiva={busquedaActiva}
+              chatAbierto={Boolean(selectedConv)}
+              onSelect={selectSubcat}
+              onArchivarInactivos={autoArchivarInactivos}
+            />
+            <section className={`flex-1 min-w-0 md:flex-none md:w-72 xl:w-80 border-r border-wa-line bg-wa-panel flex-col ${selectedConv ? "hidden md:flex" : "flex"}`}>
+              {/* Cabecera de la bandeja, estilo WhatsApp: título + acciones. */}
+              <div className="px-4 pt-5 md:pt-4 pb-3 flex flex-col gap-3 flex-shrink-0">
+                <div className="flex items-center justify-between gap-2">
+                  <h1 className="text-xl font-bold text-wa-ink">Chats</h1>
+                  <div className="flex items-center gap-1">
+                    {/* Luna global: interruptor compacto. Apagada = aviso rojo debajo. */}
+                    <button
+                      onClick={toggleLunaGlobal}
+                      disabled={togglingLunaGlobal}
+                      title={lunaGlobalActiva ? "Luna encendida en todos los chats (clic para apagarla globalmente)" : "Luna APAGADA globalmente (clic para encender)"}
+                      className={`p-2 rounded-full transition-colors disabled:opacity-50 ${lunaGlobalActiva ? "text-wa-green hover:bg-wa-hover" : "text-red-400 hover:bg-wa-hover animate-pulse"}`}
                     >
-                      {totalFilasBandeja}
-                    </span>
-                    <button className="md:hidden text-gray-500" onClick={() => setShowAdmin(true)}><Shield className="w-4 h-4" /></button>
+                      <Moon className={`w-[18px] h-[18px] ${togglingLunaGlobal ? "animate-spin" : ""}`} />
+                    </button>
+                    {/* 🔄 Sincronizar directo con Chatwoot (repara Supabase aunque n8n esté caído) */}
+                    <button
+                      onClick={() => void sincronizarManualChatwoot()}
+                      disabled={sincronizandoCW}
+                      className="p-2 rounded-full text-wa-mute hover:text-wa-ink hover:bg-wa-hover transition-colors disabled:opacity-50"
+                      title="Sincronizar chats con Chatwoot ahora (trae los mensajes que falten y diagnostica por qué no llegan)"
+                    >
+                      <RefreshCw className={`w-[18px] h-[18px] ${sincronizandoCW ? "animate-spin" : ""}`} />
+                    </button>
+                    <button className="md:hidden p-2 rounded-full text-wa-mute hover:text-wa-ink hover:bg-wa-hover" onClick={() => setShowAdmin(true)} title="Administración"><Shield className="w-[18px] h-[18px]" /></button>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <div className="relative flex-1">
-                    <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-500" />
-                    {/* Buscador GLOBAL: busca el nombre o el número en todo el CRM
-                        (todas las etapas, Spam y Archivados), no solo en la
-                        subcategoría abierta. */}
-                    <input 
-                      value={searchChats} 
-                      onChange={e => { setSearchChats(e.target.value); setLimiteResultadosBusqueda(LIMITE_RESULTADOS_BUSQUEDA); }}
-                      placeholder="Buscar en todo el CRM..." 
-                      title="Busca por nombre o número en todo el CRM: todas las etapas, Spam y Archivados"
-                      aria-label="Buscar por nombre o número en todo el CRM"
-                      className={`w-full bg-background border border-border rounded-lg pl-9 ${searchChats ? "pr-8" : "pr-3"} py-2 text-xs text-gray-200 placeholder-gray-500 focus:outline-none focus:border-purple-500`}
-                    />
-                    {searchChats && (
-                      <button
-                        onClick={() => { setSearchChats(""); setLimiteResultadosBusqueda(LIMITE_RESULTADOS_BUSQUEDA); }}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 hover:text-white"
-                        title="Borrar la búsqueda y volver a la subcategoría"
-                        aria-label="Borrar la búsqueda"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                  {/* 🔄 Sincronizar directo con Chatwoot (repara Supabase aunque n8n esté caído) */}
-                  <button
-                    onClick={() => void sincronizarManualChatwoot()}
-                    disabled={sincronizandoCW}
-                    className="flex-shrink-0 flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-border text-gray-400 hover:text-purple-400 hover:border-purple-500/40 hover:bg-surfaceHover transition-colors disabled:opacity-50"
-                    title="Sincronizar chats con Chatwoot ahora (trae los mensajes que falten y diagnostica por qué no llegan)"
-                  >
-                    <RefreshCw className={`w-4 h-4 ${sincronizandoCW ? "animate-spin" : ""}`} />
-                    <span className="hidden sm:inline text-[10px] font-medium">{sincronizandoCW ? "Sincronizando..." : "Chatwoot"}</span>
-                  </button>
+                {/* Buscador GLOBAL: busca el nombre o el número en todo el CRM
+                    (todas las etapas, Spam y Archivados), no solo en la carpeta abierta. */}
+                <div className="relative">
+                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-wa-mute" />
+                  <input
+                    value={searchChats}
+                    onChange={e => { setSearchChats(e.target.value); setLimiteResultadosBusqueda(LIMITE_RESULTADOS_BUSQUEDA); }}
+                    placeholder="Buscar un chat o un contacto"
+                    title="Busca por nombre o número en todo el CRM: todas las etapas, Spam y Archivados"
+                    aria-label="Buscar por nombre o número en todo el CRM"
+                    className={`w-full bg-wa-deep border border-transparent rounded-lg pl-9 ${searchChats ? "pr-8" : "pr-3"} py-2 text-[13px] text-wa-ink placeholder-wa-mute focus:outline-none focus:border-wa-green/50`}
+                  />
+                  {searchChats && (
+                    <button
+                      onClick={() => { setSearchChats(""); setLimiteResultadosBusqueda(LIMITE_RESULTADOS_BUSQUEDA); }}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-wa-mute hover:text-wa-ink"
+                      title="Borrar la búsqueda y volver a la carpeta"
+                      aria-label="Borrar la búsqueda"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
+
+                {/* Luna apagada globalmente: aviso compacto (el interruptor está arriba). */}
+                {!lunaGlobalActiva && (
+                  <button
+                    onClick={toggleLunaGlobal}
+                    disabled={togglingLunaGlobal}
+                    className="w-full flex items-center gap-2 px-3 py-2 rounded-lg bg-red-950/40 border border-red-800/60 text-red-300 text-[11px] font-semibold hover:bg-red-900/40 transition-colors disabled:opacity-50"
+                  >
+                    <Power className="w-3.5 h-3.5 flex-shrink-0" />
+                    Luna apagada en todos los chats — toca para encender
+                  </button>
+                )}
 
                 {/* Resultado visible del 🔄: qué trajo y, si algo está roto en la
                     cadena WhatsApp Personal → Evolution → Chatwoot → Supabase, qué eslabón */}
                 {avisoSync && (
-                  <div className="text-[10px] leading-snug px-2.5 py-1.5 rounded-lg bg-surface border border-border text-gray-300 break-words">
+                  <div className="text-[10px] leading-snug px-2.5 py-1.5 rounded-lg bg-wa-deep text-wa-mute break-words">
                     {avisoSync}
                   </div>
                 )}
-
-                {/* SUBPESTAÑAS DE CATEGORÍA UNIFICADAS (CARRUSEL FLUIDO) */}
-                {tab === "chats" && (
-                  <div className="relative flex items-center group">
-                    <button
-                      type="button"
-                      onClick={() => scrollSubcat("left")}
-                      className="hidden sm:flex items-center justify-center w-6 h-6 rounded-full bg-surface border border-border text-gray-400 hover:text-white hover:bg-surfaceHover shadow-md mr-1 flex-shrink-0"
-                      title="Desplazar subcategorías a la izquierda"
-                    >
-                      <ChevronLeft className="w-3.5 h-3.5" />
-                    </button>
-
-                    {/* Con el buscador en uso la lista NO es la de la subcategoría
-                        marcada (se busca en todo el CRM): el carrusel se atenúa para
-                        que se note. Tocar una subcategoría cierra la búsqueda. */}
-                    <div
-                      ref={subcatScrollRef}
-                      className={`flex-1 flex gap-1.5 overflow-x-auto scroll-smooth py-1 px-0.5 no-scrollbar select-none transition-opacity ${busquedaActiva ? "opacity-60" : ""}`}
-                      style={{ scrollbarWidth: "none", msOverflowStyle: "none" }}
-                    >
-                      {/* Subcategorías en el MISMO ORDEN del pipeline, con las pestañas
-                          "Por leer" y "En seguimiento" fijas en la posición 2 y 3. */}
-                      {(() => {
-                        const etapasOrdenadas = pipelineEtapas
-                          .filter((e: any) => !e.es_spam && !e.es_archivado)
-                          .sort((a: any, b: any) => (Number(a.orden) || 0) - (Number(b.orden) || 0));
-
-                        const btnPorLeer = (
-                          <button
-                            key="subcat-por-leer"
-                            data-cat={CATEGORIA_POR_LEER}
-                            onClick={() => selectSubcat(CATEGORIA_POR_LEER)}
-                            className={`flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
-                              chatCategoria === CATEGORIA_POR_LEER
-                                ? "bg-red-600 text-white border-red-500 shadow-md shadow-red-900/30 ring-2 ring-red-500/30"
-                                : "bg-red-950/20 border-red-900/40 text-red-300 hover:text-red-200 hover:border-red-600/50 hover:bg-red-950/40"
-                            }`}
-                            title={`Chats con mensajes pendientes por leer (${conversacionesPorLeer.length})`}
-                          >
-                            <MailOpen className="w-3.5 h-3.5" />
-                            <span>Por leer</span>
-                            <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                              chatCategoria === CATEGORIA_POR_LEER ? "bg-white/20 text-white" : "bg-red-900/50 text-red-200"
-                            }`}>
-                              {conversacionesPorLeer.length}
-                            </span>
-                          </button>
-                        );
-
-                        const btnSeguimiento = (
-                          <button
-                            key="subcat-en-seguimiento"
-                            data-cat={CATEGORIA_EN_SEGUIMIENTO}
-                            onClick={() => selectSubcat(CATEGORIA_EN_SEGUIMIENTO)}
-                            className={`flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
-                              chatCategoria === CATEGORIA_EN_SEGUIMIENTO
-                                ? "bg-cyan-600 text-white border-cyan-500 shadow-md shadow-cyan-900/30 ring-2 ring-cyan-500/30"
-                                : "bg-cyan-950/20 border-cyan-900/40 text-cyan-300 hover:text-cyan-200 hover:border-cyan-600/50 hover:bg-cyan-950/40"
-                            }`}
-                            title={`Clientes en seguimiento diario pendientes para hoy (${conversacionesEnSeguimiento.length}). Se renueva cada día a las 8:00 AM.`}
-                          >
-                            <BellRing className="w-3.5 h-3.5" />
-                            <span>En seguimiento</span>
-                            <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                              chatCategoria === CATEGORIA_EN_SEGUIMIENTO ? "bg-white/20 text-white" : "bg-cyan-900/50 text-cyan-200"
-                            }`}>
-                              {conversacionesEnSeguimiento.length}
-                            </span>
-                          </button>
-                        );
-
-                        const btnEtapa = (etapa: any) => {
-                          const activa = chatCategoria === etapa.clave;
-                          const conteo = conteosPorEtapa[etapa.clave] || 0;
-                          const esApi = etapa.cuenta_responsable === "meta_business";
-                          return (
-                            <button
-                              key={etapa.id || etapa.clave}
-                              data-cat={etapa.clave}
-                              onClick={() => selectSubcat(etapa.clave)}
-                              className={`flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
-                                activa
-                                  ? "bg-purple-600 text-white border-purple-500 shadow-md shadow-purple-900/30 ring-2 ring-purple-500/30"
-                                  : "bg-surface border-border text-gray-400 hover:text-gray-200 hover:border-purple-500/40 hover:bg-surfaceHover"
-                              }`}
-                              title={`Etapa "${etapa.nombre}" • Cuenta: ${esApi ? "WhatsApp API" : "WhatsApp Personal"}`}
-                            >
-                              <span className="text-[10px]">{esApi ? "🌐" : "👤"}</span>
-                              <span>{etapa.nombre}</span>
-                              <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                                activa ? "bg-white/20 text-white" : "bg-background text-gray-400"
-                              }`}>
-                                {conteo}
-                              </span>
-                            </button>
-                          );
-                        };
-
-                        // Orden: etapa 1, Por leer, En seguimiento, etapa 2, etapa 3, ...
-                        const items: React.ReactNode[] = [];
-                        etapasOrdenadas.forEach((etapa: any, idx: number) => {
-                          items.push(btnEtapa(etapa));
-                          if (idx === 0) {
-                            items.push(btnPorLeer);
-                            items.push(btnSeguimiento);
-                          }
-                        });
-                        if (etapasOrdenadas.length === 0) {
-                          items.push(btnPorLeer, btnSeguimiento);
-                        }
-                        return items;
-                      })()}
-
-                      {/* 4. Spam */}
-                      <button
-                        data-cat="spam"
-                        onClick={() => selectSubcat("spam")}
-                        className={`flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
-                          chatCategoria === "spam"
-                            ? "bg-gray-200 text-gray-900 border-gray-100 shadow-md ring-2 ring-gray-400/30"
-                            : "bg-surface border-border text-gray-400 hover:text-gray-200 hover:border-gray-600 hover:bg-surfaceHover"
-                        }`}
-                        title={`Chats marcados como spam (${conversacionesSpam.length})`}
-                      >
-                        <Ban className="w-3.5 h-3.5" />
-                        <span>Spam</span>
-                        <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                          chatCategoria === "spam" ? "bg-gray-800 text-white" : "bg-background text-gray-400"
-                        }`}>
-                          {conversacionesSpam.length}
-                        </span>
-                      </button>
-
-                      {/* 5. Archivados (subcategoría en vez de pestaña completa) */}
-                      <button
-                        data-cat={CATEGORIA_ARCHIVADOS}
-                        onClick={() => selectSubcat(CATEGORIA_ARCHIVADOS)}
-                        className={`flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
-                          chatCategoria === CATEGORIA_ARCHIVADOS
-                            ? "bg-amber-600 text-white border-amber-500 shadow-md shadow-amber-900/30 ring-2 ring-amber-500/30"
-                            : "bg-amber-950/20 border-amber-900/40 text-amber-300 hover:text-amber-200 hover:border-amber-600/50 hover:bg-amber-950/40"
-                        }`}
-                        title={`Conversaciones archivadas (${conversacionesArchivadas.length})`}
-                      >
-                        <Archive className="w-3.5 h-3.5" />
-                        <span>Archivados</span>
-                        <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                          chatCategoria === CATEGORIA_ARCHIVADOS ? "bg-white/20 text-white" : "bg-amber-900/50 text-amber-200"
-                        }`}>
-                          {conversacionesArchivadas.length}
-                        </span>
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => scrollSubcat("right")}
-                      className="hidden sm:flex items-center justify-center w-6 h-6 rounded-full bg-surface border border-border text-gray-400 hover:text-white hover:bg-surfaceHover shadow-md ml-1 flex-shrink-0"
-                      title="Desplazar subcategorías a la derecha"
-                    >
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-
-                {tab === "chats" && (
-                  <button onClick={autoArchivarInactivos} className="w-full flex items-center justify-center gap-2 py-2 rounded-lg bg-amber-950/30 border border-amber-900/50 text-amber-400 hover:bg-amber-900/30 text-xs font-medium transition-colors">
-                    <Archive className="w-3.5 h-3.5" /> Archivar inactivos (+7 días)
-                  </button>
-                )}
               </div>
-              <div className="flex-1 overflow-y-auto divide-y divide-border/50">
+              <div className="flex-1 overflow-y-auto">
                 {/* Aviso del buscador global: deja claro que la lista de abajo sale
-                    de todo el CRM y no de la subcategoría marcada en el carrusel. */}
+                    de todo el CRM y no de la carpeta marcada en el panel lateral. */}
                 {busquedaActiva && !loadingChats && (
-                  <div className="px-4 py-2 bg-purple-950/30 text-[11px] leading-snug text-purple-200 flex items-start gap-1.5">
+                  <div className="px-4 py-2 bg-wa-deep text-[11px] leading-snug text-wa-mute flex items-start gap-1.5">
                     <Search className="w-3 h-3 mt-0.5 flex-shrink-0" />
                     <span className="min-w-0 break-words">
-                      Buscando <span className="font-semibold">«{searchChats.trim()}»</span> en todo el CRM ·{" "}
-                      <span className="font-semibold">
+                      Buscando <span className="font-semibold text-wa-ink">«{searchChats.trim()}»</span> en todo el CRM ·{" "}
+                      <span className="font-semibold text-wa-ink">
                         {totalFilasBandeja === 1 ? "1 resultado" : `${totalFilasBandeja} resultados`}
                       </span>
                       {bandejaIncompleta && (
@@ -5204,16 +5047,16 @@ export default function CRMApp() {
                     </span>
                   </div>
                 )}
-                {loadingChats ? <div className="p-6 text-center text-sm text-gray-500">Cargando...</div>
+                {loadingChats ? <div className="p-6 text-center text-sm text-wa-mute">Cargando...</div>
                   : filasBandeja.length === 0
                   ? (busquedaActiva
-                    ? <div className="p-6 text-center text-sm text-gray-500">
-                        <p>No se encontró <span className="text-gray-300 break-words">«{searchChats.trim()}»</span> en ningún lugar del CRM.</p>
-                        <p className="mt-2 text-xs text-gray-600">
+                    ? <div className="p-6 text-center text-sm text-wa-mute">
+                        <p>No se encontró <span className="text-wa-ink break-words">«{searchChats.trim()}»</span> en ningún lugar del CRM.</p>
+                        <p className="mt-2 text-xs text-wa-mute/70">
                           Se buscó en todas las etapas, Spam y Archivados, por número y por el nombre que le pusiste al contacto. Prueba con menos letras o solo con los últimos dígitos del número.
                         </p>
                       </div>
-                    : <div className="p-6 text-center text-sm text-gray-500">
+                    : <div className="p-6 text-center text-sm text-wa-mute">
                       {chatCategoria === CATEGORIA_POR_LEER ? "No hay chats pendientes por leer 🎉"
                         : chatCategoria === CATEGORIA_EN_SEGUIMIENTO ? "No hay clientes en seguimiento pendientes para hoy 🎉"
                         : chatCategoria === CATEGORIA_ARCHIVADOS ? "No hay conversaciones archivadas 📦"
@@ -5236,99 +5079,111 @@ export default function CRMApp() {
                     const etapaText = esSpamChat ? "text-gray-300" : isArchivada ? "text-amber-300" : (etapaCliente?.text_color || "text-gray-400");
                     const esApi = etapaCliente?.cuenta_responsable === "meta_business";
                     const diasArchivado = conv.fecha_archivado ? Math.floor((Date.now() - new Date(conv.fecha_archivado).getTime()) / (1000*60*60*24)) : Math.floor((Date.now() - new Date(conv.ultimo_mensaje_en).getTime()) / (1000*60*60*24));
+                    const noLeidos = (conv.no_leidos || 0) > 0 && !isArchivada;
+                    // Hora estilo WhatsApp: hora de hoy, "Ayer", o la fecha.
+                    const fechaUlt = new Date(conv.ultimo_mensaje_en);
+                    const hoyLista = new Date();
+                    const ayerLista = new Date(hoyLista); ayerLista.setDate(hoyLista.getDate() - 1);
+                    const horaLista = isArchivada ? `${diasArchivado}d`
+                      : fechaUlt.toDateString() === hoyLista.toDateString() ? fechaUlt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                      : fechaUlt.toDateString() === ayerLista.toDateString() ? "Ayer"
+                      : fechaUlt.toLocaleDateString([], { day: "2-digit", month: "2-digit", year: "2-digit" });
+                    // Punto de etapa solo en vistas mixtas (Todos, Por leer, En
+                    // seguimiento): en una carpeta de etapa todas las filas son iguales.
+                    const vistaMixta = chatCategoria === CATEGORIA_TODOS || chatCategoria === CATEGORIA_POR_LEER || chatCategoria === CATEGORIA_EN_SEGUIMIENTO;
 
                     return (
-                      <div key={conv.id} className={`group relative w-full flex items-start gap-3 text-left hover:bg-surfaceHover transition-colors ${selectedConv?.id === conv.id ? `bg-surfaceHover border-l-4 ${etapaColor}` : `border-l-4 ${etapaColor} ${etapaBg}`}`}>
-                        <button onClick={() => selectConversation(conv, { ubicar: busquedaActiva })} className="flex-1 p-4 flex items-start gap-3 text-left">
-                          <div className="relative flex-shrink-0">
-                            <div className={`w-12 h-12 rounded-full bg-surface border ${etapaColor} flex items-center justify-center ${etapaText} font-bold overflow-hidden ${isArchivada ? "opacity-80" : ""}`}>
-                              {cliente?.foto_url
-                                ? <img src={cliente.foto_url} alt="" className={`w-full h-full object-cover ${isArchivada ? "grayscale" : ""}`} />
-                                : displayName.startsWith("+")
-                                  ? <Phone className="w-5 h-5" />
-                                  : <span>{displayName.charAt(0).toUpperCase()}</span>}
+                      <div key={conv.id} className={`group relative w-full text-left transition-colors ${selectedConv?.id === conv.id ? "bg-wa-active" : "hover:bg-wa-hover"}`}>
+                        <button onClick={() => selectConversation(conv, { ubicar: busquedaActiva })} className="w-full flex items-stretch gap-3 px-3 text-left">
+                          {/* Avatar */}
+                          <div className="py-3 flex-shrink-0">
+                            <div className="relative">
+                              <div className={`w-12 h-12 rounded-full bg-wa-deep flex items-center justify-center text-wa-mute font-bold overflow-hidden ${isArchivada ? "opacity-80" : ""}`}>
+                                {cliente?.foto_url
+                                  ? <img src={cliente.foto_url} alt="" className={`w-full h-full object-cover ${isArchivada ? "grayscale" : ""}`} />
+                                  : displayName.startsWith("+")
+                                    ? <Phone className="w-5 h-5" />
+                                    : <span>{displayName.charAt(0).toUpperCase()}</span>}
+                              </div>
+                              {conv.agente_activo && !cliente?.es_spam && lunaGlobalActiva && !isArchivada && <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-purple-600 border-2 border-wa-panel flex items-center justify-center" title="Luna respondiendo en este chat"><Bot className="w-2.5 h-2.5 text-white" /></span>}
+                              {!lunaGlobalActiva && !cliente?.es_spam && !isArchivada && <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-red-800 border-2 border-wa-panel flex items-center justify-center" title="Luna apagada globalmente"><Power className="w-2 h-2 text-red-200" /></span>}
+                              {isArchivada && <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-amber-900 border-2 border-wa-panel flex items-center justify-center"><Archive className="w-2.5 h-2.5 text-amber-300" /></span>}
                             </div>
-                            {conv.agente_activo && !cliente?.es_spam && lunaGlobalActiva && !isArchivada && <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-purple-600 border-2 border-surface flex items-center justify-center"><Bot className="w-2.5 h-2.5 text-white" /></span>}
-                            {!lunaGlobalActiva && !cliente?.es_spam && !isArchivada && <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-red-800 border-2 border-surface flex items-center justify-center" title="Luna apagada globalmente"><Power className="w-2 h-2 text-red-200" /></span>}
-                            {isArchivada && <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-amber-900 border-2 border-surface flex items-center justify-center"><Archive className="w-2.5 h-2.5 text-amber-300" /></span>}
-                            {tieneNotas && <span className="absolute -top-1 -left-1 w-4 h-4 rounded-full bg-amber-600 border-2 border-surface flex items-center justify-center"><StickyNote className="w-2.5 h-2.5 text-white" /></span>}
                           </div>
-                          <div className="flex-1 min-w-0">
-                            <div className="flex justify-between mb-1 gap-2">
-                              <h2 className={`text-sm font-semibold truncate flex items-center gap-1 ${etapaText} ${displayName.startsWith("+") ? "font-mono tracking-tight" : ""}`}>
-                                {displayName}
+                          {/* Nombre + vista previa, con divisor que arranca tras el avatar */}
+                          <div className="flex-1 min-w-0 py-3 border-b border-wa-line/40">
+                            <div className="flex items-baseline justify-between gap-2">
+                              <h2 className={`text-[15px] truncate flex items-center gap-1.5 text-wa-ink ${noLeidos ? "font-semibold" : "font-medium"} ${displayName.startsWith("+") ? "font-mono tracking-tight" : ""}`}>
+                                {vistaMixta && etapaCliente && !esSpamChat && !isArchivada && (
+                                  <span className={`w-2 h-2 rounded-full flex-shrink-0 ${etapaColor.replace("border-", "bg-")}`} title={etapaCliente.nombre} />
+                                )}
+                                <span className="truncate">{displayName}</span>
                                 {cliente?.en_seguimiento && (
-                                  <span title={estaPendienteSeguimientoHoy(cliente) ? "En seguimiento (pendiente hoy)" : "En seguimiento (revisado)"}>
-                                    <BellRing className={`w-3 h-3 ${estaPendienteSeguimientoHoy(cliente) ? "text-cyan-400 animate-pulse" : "text-gray-500"}`} />
+                                  <span title={estaPendienteSeguimientoHoy(cliente) ? "En seguimiento (pendiente hoy)" : "En seguimiento (revisado)"} className="flex-shrink-0">
+                                    <BellRing className={`w-3 h-3 ${estaPendienteSeguimientoHoy(cliente) ? "text-wa-green animate-pulse" : "text-wa-mute"}`} />
                                   </span>
                                 )}
-                                {tieneNotas && <StickyNote className="w-3 h-3 text-amber-400" />}
+                                {tieneNotas && <StickyNote className="w-3 h-3 text-amber-400 flex-shrink-0" />}
                               </h2>
-                              <div className="flex flex-col items-end gap-1 flex-shrink-0">
-                                <span className="text-[10px] text-gray-500">
-                                  {isArchivada ? `${diasArchivado}d` : new Date(conv.ultimo_mensaje_en).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                                </span>
-                                {/* Ventana de 24 h: en los chats con conversación del WhatsApp API
-                                    (incluidos los unificados con Personal). WhatsApp Personal puro no
-                                    tiene esa regla, así que ahí no aparece nada. */}
+                              <span className={`text-[11px] flex-shrink-0 ${noLeidos ? "text-wa-green font-medium" : "text-wa-mute"}`}>
+                                {horaLista}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 mt-0.5">
+                              <p className={`text-[13px] truncate flex items-center gap-1 ${noLeidos ? "text-wa-ink/90 font-medium" : "text-wa-mute"}`}>
+                                {(conv.ultimo_mensaje === "[audio]" || conv.ultimo_mensaje === "[nota_de_voz]" || (conv.ultimo_mensaje && /\[audio\]|nota_de_voz|Nota de voz/i.test(conv.ultimo_mensaje)))
+                                  ? (<><Mic className="w-3.5 h-3.5 text-wa-mute flex-shrink-0" /><span>Nota de voz</span></>)
+                                  : (conv.ultimo_mensaje || "Sin mensajes")}
+                              </p>
+                              <div className="flex items-center gap-1.5 flex-shrink-0">
+                                {/* Ventana de 24 h del WhatsApp API (también en unificados con Personal). */}
                                 {!isArchivada && tieneChatApi(conv) && (
                                   <VentanaWhatsApp
                                     estado={calcularVentana(ultimoEntranteApiDeConversacion(conv), nowTick)}
                                     variante="lista"
                                   />
                                 )}
-                                {conv.no_leidos > 0 && !isArchivada && (
-                                  <span className="bg-red-600 text-white text-[9px] min-w-[18px] h-[18px] px-1 rounded-full flex items-center justify-center font-bold" title={`${conv.no_leidos} mensaje(s) sin revisar`}>
+                                {chatCategoria === CATEGORIA_EN_SEGUIMIENTO && estaPendienteSeguimientoHoy(cliente) && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => { e.stopPropagation(); marcarSeguimientoRevisado(conv.cliente_id); }}
+                                    className="text-[10px] px-2 py-0.5 rounded-full bg-wa-green/15 border border-wa-green/40 text-wa-green hover:bg-wa-green/25 transition-colors flex items-center gap-1 font-semibold"
+                                    title="Marcar revisado por hoy (sale de la lista hasta mañana 8:00 AM)"
+                                  >
+                                    <Check className="w-2.5 h-2.5" /> Revisado
+                                  </button>
+                                )}
+                                {noLeidos && (
+                                  <span className="bg-wa-green text-wa-badge-ink text-[11px] min-w-[20px] h-5 px-1.5 rounded-full flex items-center justify-center font-bold" title={`${conv.no_leidos} mensaje(s) sin revisar`}>
                                     {conv.no_leidos > 99 ? "99+" : conv.no_leidos}
                                   </span>
                                 )}
                               </div>
                             </div>
-                            <div className="flex items-center gap-1 mb-1 flex-wrap">
-                              {/* Resultado del buscador global: dónde está el contacto. */}
-                              {busquedaActiva && <span className="text-[9px] text-gray-500">📍 Está en</span>}
-                              {busquedaActiva && esSpamChat ? (
-                                <span className="text-[9px] px-1.5 py-0 rounded bg-gray-500/15 text-gray-300 border border-gray-500">
-                                  SPAM
-                                </span>
-                              ) : isArchivada ? (
-                                <span className="text-[9px] px-1.5 py-0 rounded bg-amber-900/50 text-amber-300 border border-amber-800/50">
-                                  {busquedaActiva ? "ARCHIVADOS" : "ARCHIVADO"}
-                                </span>
-                              ) : etapaCliente && !cliente?.es_spam ? (
-                                <span className={`inline-flex items-center gap-1 text-[9px] px-1.5 py-0 rounded ${etapaBg} ${etapaText} border ${etapaColor}`}>
-                                  <span>{esApi ? "🌐" : "👤"}</span>
-                                  <span>{etapaCliente.nombre}</span>
-                                </span>
-                              ) : null}
-                              {/* Si el título es el nombre, el resultado muestra también el
-                                  número: confirma que es el contacto que se buscaba. */}
-                              {busquedaActiva && telefonoResultado && (
-                                <span className="text-[10px] font-mono text-gray-500">{telefonoResultado}</span>
-                              )}
-                              {chatCategoria === CATEGORIA_EN_SEGUIMIENTO && estaPendienteSeguimientoHoy(cliente) && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => { e.stopPropagation(); marcarSeguimientoRevisado(conv.cliente_id); }}
-                                  className="text-[9px] px-1.5 py-0.5 rounded bg-cyan-950 border border-cyan-700 text-cyan-300 hover:bg-cyan-900 transition-colors flex items-center gap-1 font-semibold"
-                                  title="Marcar revisado por hoy (sale de la lista hasta mañana 8:00 AM)"
-                                >
-                                  <Check className="w-2.5 h-2.5" /> Revisado
-                                </button>
-                              )}
-                            </div>
-                            <p className="text-xs text-gray-400 truncate flex items-center gap-1">
-                              {(conv.ultimo_mensaje === "[audio]" || conv.ultimo_mensaje === "[nota_de_voz]" || (conv.ultimo_mensaje && /\[audio\]|nota_de_voz|Nota de voz/i.test(conv.ultimo_mensaje)))
-                                ? (<><Mic className="w-3.5 h-3.5 text-purple-400 flex-shrink-0" /><span>Nota de voz</span></>)
-                                : (conv.ultimo_mensaje || "Sin mensajes")}
-                            </p>
+                            {/* Resultado del buscador global: dónde está el contacto. */}
+                            {busquedaActiva && (
+                              <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                                <span className="text-[10px] text-wa-mute">Está en</span>
+                                {esSpamChat ? (
+                                  <span className="text-[10px] px-1.5 py-0 rounded bg-gray-500/15 text-gray-300 border border-gray-500">SPAM</span>
+                                ) : isArchivada ? (
+                                  <span className="text-[10px] px-1.5 py-0 rounded bg-amber-900/50 text-amber-300 border border-amber-800/50">ARCHIVADOS</span>
+                                ) : etapaCliente ? (
+                                  <span className={`inline-flex items-center gap-1 text-[10px] px-1.5 py-0 rounded ${etapaBg} ${etapaText} border ${etapaColor}`}>
+                                    <span>{esApi ? "🌐" : "👤"}</span>
+                                    <span>{etapaCliente.nombre}</span>
+                                  </span>
+                                ) : null}
+                                {telefonoResultado && <span className="text-[10px] font-mono text-wa-mute">{telefonoResultado}</span>}
+                              </div>
+                            )}
                           </div>
                         </button>
-                        <div className="absolute right-2 top-2 hidden group-hover:flex items-center gap-1 bg-surface border border-border rounded-lg p-1 shadow-lg">
+                        <div className="absolute right-2 top-2 hidden group-hover:flex items-center gap-1 bg-wa-deep border border-wa-line rounded-lg p-1 shadow-lg">
                           {isArchivada ? (
-                            <button onClick={(e) => { e.stopPropagation(); archivarConversacion(conv.id, false); }} className="p-1.5 text-emerald-400 hover:bg-emerald-950/50 rounded-md transition-colors" title="Restaurar a bandeja"><ArchiveRestore className="w-3.5 h-3.5" /></button>
+                            <button onClick={(e) => { e.stopPropagation(); archivarConversacion(conv.id, false); }} className="p-1.5 text-wa-green hover:bg-wa-hover rounded-md transition-colors" title="Restaurar a bandeja"><ArchiveRestore className="w-3.5 h-3.5" /></button>
                           ) : (
-                            <button onClick={(e) => { e.stopPropagation(); archivarConversacion(conv.id, true); }} className="p-1.5 text-amber-400 hover:bg-amber-950/50 rounded-md transition-colors" title="Archivar"><Archive className="w-3.5 h-3.5" /></button>
+                            <button onClick={(e) => { e.stopPropagation(); archivarConversacion(conv.id, true); }} className="p-1.5 text-wa-mute hover:text-wa-ink hover:bg-wa-hover rounded-md transition-colors" title="Archivar"><Archive className="w-3.5 h-3.5" /></button>
                           )}
                           <button onClick={(e) => { e.stopPropagation(); solicitarEliminarCliente(conv); }} className="p-1.5 text-red-400 hover:bg-red-950/50 rounded-md transition-colors" title="Eliminar cliente"><Trash2 className="w-3.5 h-3.5" /></button>
                         </div>
@@ -5341,7 +5196,7 @@ export default function CRMApp() {
                   <button
                     type="button"
                     onClick={() => setLimiteResultadosBusqueda(Number.MAX_SAFE_INTEGER)}
-                    className="w-full px-4 py-3 text-center text-xs font-medium text-purple-300 hover:bg-surfaceHover transition-colors"
+                    className="w-full px-4 py-3 text-center text-xs font-medium text-wa-green hover:bg-wa-hover transition-colors"
                   >
                     Mostrando {filasBandeja.length} de {totalFilasBandeja} · Ver todos
                   </button>
@@ -5353,34 +5208,52 @@ export default function CRMApp() {
               /* min-w-0: permite que la columna del chat encoja cuando la ficha del
                     cliente está abierta; sin esto el ancho mínimo del compositor
                     empujaba la ventana del cliente fuera de la pantalla. */
-                <div className="flex-1 min-w-0 flex w-full h-full absolute inset-0 md:relative bg-background z-20">
+                <div className="flex-1 min-w-0 flex w-full h-full absolute inset-0 md:relative bg-wa-bg z-20">
                 {/* El chat solo se oculta (para dejar ver la ficha) por debajo de
                     xl; de md a xl la ficha se abre como panel superpuesto. */}
                 <section className={`flex-1 flex flex-col h-full min-h-0 min-w-0 overflow-hidden ${showMobileDetails ? "hidden xl:flex" : "flex"}`}>
                   {/* Cabecera flexible: si la columna del chat queda estrecha, los
                       botones de acción bajan a una segunda fila en vez de salirse
                       de la pantalla (antes quedaban cortados por overflow-hidden). */}
-                  <header className="min-h-[4rem] px-3 md:px-6 py-2 md:py-0 border-b border-border bg-surface/80 backdrop-blur-md flex flex-wrap items-center justify-between gap-x-2 gap-y-2 flex-shrink-0">
+                  {/* Cabecera estilo WhatsApp: avatar + nombre + estado, y
+                      acciones como iconos compactos con tooltip. */}
+                  <header className="h-16 px-3 md:px-4 border-b border-wa-line bg-wa-deep flex items-center justify-between gap-2 flex-shrink-0">
                     <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <button onClick={() => setSelectedConv(null)} className="md:hidden p-2 -ml-2 text-gray-400 hover:text-white flex-shrink-0"><ArrowLeft className="w-5 h-5" /></button>
-                      <div className="w-10 h-10 rounded-full bg-surface border border-border flex items-center justify-center text-purple-400 font-bold overflow-hidden flex-shrink-0">
+                      <button onClick={() => setSelectedConv(null)} className="md:hidden p-2 -ml-2 text-wa-mute hover:text-wa-ink flex-shrink-0" title="Volver a la bandeja"><ArrowLeft className="w-5 h-5" /></button>
+                      <div className="w-10 h-10 rounded-full bg-wa-panel flex items-center justify-center text-wa-mute font-bold overflow-hidden flex-shrink-0 cursor-pointer" onClick={() => setShowMobileDetails(true)}>
                         {clienteActual.foto_url
                           ? <img src={clienteActual.foto_url} className="w-full h-full object-cover" alt="" />
                           : getNombreManual(clienteActual)
                             ? <span>{getNombreManual(clienteActual).charAt(0).toUpperCase()}</span>
-                            : <Phone className="w-4 h-4 text-purple-400" />}
+                            : <Phone className="w-4 h-4" />}
                       </div>
-                      <div className="flex flex-col cursor-pointer min-w-0" onClick={() => setShowMobileDetails(true)}>
-                        <h2 className={`text-sm font-bold text-gray-100 flex items-center gap-1 min-w-0 ${getDisplayName(clienteActual, selectedConv).startsWith("+") ? "font-mono" : ""}`}>
-                          <span className="truncate" title={getDisplayName(clienteActual, selectedConv)}>{getDisplayName(clienteActual, selectedConv)}</span>
+                      <div className="flex flex-col cursor-pointer min-w-0" onClick={() => setShowMobileDetails(true)} title="Ver ficha del cliente">
+                        <h2 className={`text-[15px] font-semibold text-wa-ink flex items-center gap-1 min-w-0 ${getDisplayName(clienteActual, selectedConv).startsWith("+") ? "font-mono" : ""}`}>
+                          <span className="truncate">{getDisplayName(clienteActual, selectedConv)}</span>
                           {clienteActual.notas_personales && <StickyNote className="w-3 h-3 text-amber-400 flex-shrink-0" />}
                         </h2>
-                        <span className="text-[10px] text-gray-400 flex items-center gap-1 font-mono min-w-0">
-                          <Phone className="w-3 h-3 flex-shrink-0" /><span className="truncate">{getTelefonoE164(clienteActual, selectedConv) || "Sin número"}</span>
-                        </span>
+                        {(() => {
+                          const et = getEtapa(clienteActual?.estado);
+                          const esApi = et?.cuenta_responsable === "meta_business";
+                          return (
+                            <span className="text-[11px] text-wa-mute flex items-center gap-1 min-w-0">
+                              <span className="truncate font-mono">{getTelefonoE164(clienteActual, selectedConv) || "Sin número"}</span>
+                              <span className="flex-shrink-0">·</span>
+                              <span className="truncate flex-shrink-0">{et?.nombre || "Nuevo Lead"}</span>
+                              <span className="flex-shrink-0" title={`Cuenta responsable: ${esApi ? "WhatsApp API" : "WhatsApp Personal"}`}>{esApi ? "🌐" : "👤"}</span>
+                            </span>
+                          );
+                        })()}
                       </div>
                     </div>
-                    <div className="flex flex-wrap items-center justify-end gap-1.5 md:gap-2 min-w-0">
+                    <div className="flex items-center gap-0.5 flex-shrink-0">
+                      {/* Ventana de 24 h de WhatsApp API: tiempo restante para responder */}
+                      {tieneChatApi(selectedConv) && (
+                        <span className="hidden md:flex mr-1">
+                          <VentanaWhatsApp estado={estadoVentanaAbierto} variante="cabecera" />
+                        </span>
+                      )}
+
                       {!clienteActual.es_spam && esConversacionWhatsAppPersonal(selectedConv) && (
                         <button
                           onClick={llamarPorWhatsAppPersonal}
@@ -5392,101 +5265,77 @@ export default function CRMApp() {
                                 ? "Verificando que el número esté guardado en el teléfono..."
                                 : contactoEnTelefono === false
                                   ? "Guarda el contacto en el teléfono antes de llamar"
-                                  : "Intentar llamada de voz con WhatsApp Personal"
+                                  : "Llamar por WhatsApp Personal"
                           }
-                          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-all disabled:opacity-50 ${
+                          className={`p-2 rounded-full transition-colors disabled:opacity-40 ${
                             contactoEnTelefono === true && llamadasPersonalDisponibles
-                              ? "bg-emerald-950/40 border-emerald-700 text-emerald-300 hover:bg-emerald-900/60"
-                              : "bg-surfaceHover border-border text-gray-500"
+                              ? "text-wa-green hover:bg-wa-hover"
+                              : "text-wa-mute hover:bg-wa-hover"
                           }`}
                         >
-                          <PhoneCall className={`w-3.5 h-3.5 ${llamandoWhatsApp ? "animate-pulse" : ""}`} />
-                          <span className="hidden xl:inline">{llamandoWhatsApp ? "Abriendo..." : contactoEnTelefono === null ? "Verificando..." : contactoEnTelefono ? "Llamar" : "Guardar contacto"}</span>
+                          <PhoneCall className={`w-[18px] h-[18px] ${llamandoWhatsApp ? "animate-pulse" : ""}`} />
                         </button>
                       )}
                       {!clienteActual.es_spam && (!lunaGlobalActiva ? (
-                        <button onClick={toggleLunaGlobal} className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-all bg-red-950/40 border-red-700 text-red-300 animate-pulse">
-                          <Power className="w-3.5 h-3.5" /><span>Luna APAGADA</span>
+                        <button onClick={toggleLunaGlobal} title="Luna APAGADA globalmente (clic para encender)" className="p-2 rounded-full text-red-400 hover:bg-wa-hover animate-pulse">
+                          <Power className="w-[18px] h-[18px]" />
                         </button>
                       ) : (
-                        <button onClick={toggleAgenteIA} title={selectedConv.agente_activo ? "Luna respondiendo en este chat (clic para pausarla)" : "Luna pausada en este chat (clic para activarla)"} className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-all ${selectedConv.agente_activo ? "bg-purple-950/50 border-purple-700 text-purple-300" : "bg-surfaceHover border-border text-gray-400"}`}>
-                          <Bot className="w-3.5 h-3.5" /><span className="hidden xl:inline">{selectedConv.agente_activo ? "Luna: ON" : "Pausada"}</span>
+                        <button onClick={toggleAgenteIA} title={selectedConv.agente_activo ? "Luna respondiendo en este chat (clic para pausarla)" : "Luna pausada en este chat (clic para activarla)"} className={`p-2 rounded-full transition-colors ${selectedConv.agente_activo ? "text-purple-400 hover:bg-wa-hover" : "text-wa-mute hover:bg-wa-hover"}`}>
+                          <Bot className="w-[18px] h-[18px]" />
                         </button>
                       ))}
-
-                      {/* Cuenta encargada activa */}
-                      {(() => {
-                        const et = getEtapa(clienteActual?.estado);
-                        const esApi = et?.cuenta_responsable === "meta_business";
-                        return (
-                          <span
-                            className={`hidden md:flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold border ${
-                              esApi ? "bg-indigo-950/40 border-indigo-700/50 text-indigo-300" : "bg-blue-950/40 border-blue-700/50 text-blue-300"
-                            }`}
-                            title={`Cuenta responsable de esta etapa: ${esApi ? "WhatsApp API" : "WhatsApp Personal"}`}
-                          >
-                            <span>{esApi ? "🌐 API" : "👤 Personal"}</span>
-                          </span>
-                        );
-                      })()}
-
-                      {/* Ventana de 24 h de WhatsApp API: tiempo restante desde el último mensaje del cliente */}
-                      {tieneChatApi(selectedConv) && (
-                        <span className="hidden md:flex">
-                          <VentanaWhatsApp estado={estadoVentanaAbierto} variante="cabecera" />
-                        </span>
-                      )}
 
                       {/* Check rápido de En seguimiento */}
                       <button
                         type="button"
                         onClick={() => toggleEnSeguimientoCliente(clienteActual.id)}
-                        className={`flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium border transition-all ${
+                        className={`p-2 rounded-full transition-colors ${
                           clienteActual?.en_seguimiento
-                            ? "bg-cyan-950/50 border-cyan-500 text-cyan-300 shadow-sm"
-                            : "bg-surfaceHover border-border text-gray-400 hover:text-gray-200"
+                            ? "text-wa-green hover:bg-wa-hover"
+                            : "text-wa-mute hover:text-wa-ink hover:bg-wa-hover"
                         }`}
                         title={clienteActual?.en_seguimiento ? "En seguimiento diario activo (clic para quitar check)" : "Activar en seguimiento diario (8:00 AM)"}
                       >
-                        <BellRing className={`w-3.5 h-3.5 ${clienteActual?.en_seguimiento ? "text-cyan-400" : ""}`} />
-                        <span className="hidden 2xl:inline">Seguimiento</span>
+                        <BellRing className="w-[18px] h-[18px]" />
                       </button>
 
                       {clienteActual?.en_seguimiento && estaPendienteSeguimientoHoy(clienteActual) && (
                         <button
                           type="button"
                           onClick={() => marcarSeguimientoRevisado(clienteActual.id)}
-                          className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white shadow transition-all"
+                          className="p-2 rounded-full text-wa-green hover:bg-wa-hover transition-colors"
                           title="Marcar revisado por hoy (sale de la lista de En seguimiento hasta mañana 8:00 AM)"
                         >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span className="hidden 2xl:inline">Revisado hoy</span>
+                          <CheckCircle2 className="w-[18px] h-[18px]" />
                         </button>
                       )}
 
                       {Boolean((selectedConv as any).archivada) ? (
                         <button
                           onClick={() => archivarConversacion(selectedConv.id, false)}
-                          className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-900/40 border border-emerald-700 text-emerald-300 hover:bg-emerald-800/50 transition-colors"
+                          className="p-2 rounded-full text-wa-green hover:bg-wa-hover transition-colors"
                           title="Restaurar chat a la bandeja"
                         >
-                          <ArchiveRestore className="w-3.5 h-3.5" />
-                          <span className="hidden sm:inline">Restaurar</span>
+                          <ArchiveRestore className="w-[18px] h-[18px]" />
                         </button>
                       ) : (
-                        <button onClick={() => archivarConversacion(selectedConv.id, true)} className="p-2 text-amber-400 hover:bg-amber-950/30 rounded-lg border border-amber-900/30 transition-colors" title="Archivar"><Archive className="w-4 h-4" /></button>
+                        <button onClick={() => archivarConversacion(selectedConv.id, true)} className="p-2 rounded-full text-wa-mute hover:text-wa-ink hover:bg-wa-hover transition-colors" title="Archivar"><Archive className="w-[18px] h-[18px]" /></button>
                       )}
 
-                      <button onClick={() => solicitarEliminarCliente(selectedConv)} className="p-2 text-red-400 hover:bg-red-950/30 rounded-lg border border-red-900/30 transition-colors" title="Eliminar"><Trash2 className="w-4 h-4" /></button>
+                      <button onClick={() => solicitarEliminarCliente(selectedConv)} className="p-2 rounded-full text-wa-mute hover:text-red-400 hover:bg-wa-hover transition-colors" title="Eliminar cliente"><Trash2 className="w-[18px] h-[18px]" /></button>
                       {/* Desde xl la ficha ya está fija a la derecha: el botón ℹ️
                           solo hace falta cuando el panel se abre superpuesto. */}
-                      <button onClick={() => setShowMobileDetails(true)} className="xl:hidden p-2 text-gray-400" title="Ver ficha del cliente"><Info className="w-5 h-5" /></button>
+                      <button onClick={() => setShowMobileDetails(true)} className="xl:hidden p-2 rounded-full text-wa-mute hover:text-wa-ink hover:bg-wa-hover" title="Ver ficha del cliente"><Info className="w-[18px] h-[18px]" /></button>
                     </div>
                   </header>
 
-                  <div className="flex-1 min-h-0 overflow-y-auto p-4 md:p-6 space-y-4">
+                  {/* Fondo del chat con wallpaper místico tenue, como WhatsApp.
+                      El scroll va dentro para que el patrón quede fijo. */}
+                  <div className="flex-1 min-h-0 wa-wallpaper">
+                  <div className="relative z-[1] h-full overflow-y-auto px-4 md:px-8 lg:px-12 py-4">
                     {Boolean((selectedConv as any).archivada) && (
-                      <div className="bg-amber-950/20 border border-amber-900/30 rounded-xl p-3 flex items-center justify-between gap-2 text-xs text-amber-200/80 mb-2">
+                      <div className="bg-amber-950/20 border border-amber-900/30 rounded-xl p-3 flex items-center justify-between gap-2 text-xs text-amber-200/80 mb-3">
                         <div className="flex items-center gap-2">
                           <AlertTriangle className="w-4 h-4 text-amber-500 flex-shrink-0" />
                           <span>Esta conversación está archivada. Si respondes se restaurará automáticamente, o puedes pulsar Restaurar.</span>
@@ -5514,18 +5363,25 @@ export default function CRMApp() {
                         return `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}-${idxMsg + 1}`;
                       })();
                       const pieDeFoto = textoAdjuntoMultimedia(msg);
-                      // Marca horizontal de fecha: se dibuja solo cuando el
-                      // mensaje cambia de día respecto al anterior (o es el
-                      // primero del historial).
+                      // Divisor de fecha: solo cuando el mensaje cambia de día.
                       const diaMsg = claveDia(msg.creado_en);
                       const diaPrevio = idxMsg > 0 ? claveDia(mensajes[idxMsg - 1].creado_en) : "";
                       const mostrarDivisorFecha = Boolean(diaMsg) && diaMsg !== diaPrevio;
+                      // Agrupación estilo WhatsApp: la colita solo va en la primera
+                      // burbuja de cada grupo (mismo remitente, seguidas en el tiempo).
+                      const prevMsg = idxMsg > 0 ? mensajes[idxMsg - 1] : null;
+                      const gapMs = prevMsg ? (new Date(msg.creado_en).getTime() - new Date(prevMsg.creado_en).getTime()) : Infinity;
+                      const esPrimeroDeGrupo = !prevMsg || prevMsg.tipo !== msg.tipo || gapMs > 5 * 60 * 1000 || mostrarDivisorFecha;
 
                       return (
                         <React.Fragment key={msg.id}>
                         {mostrarDivisorFecha && <DivisorFecha fecha={msg.creado_en} />}
-                        <div className={`flex ${isMe ? "justify-end" : "justify-start"}`}>
-                          <div className={`max-w-[85%] md:max-w-[70%] rounded-2xl px-3 py-2 shadow-sm ${isMe ? "bg-purple-600 text-white rounded-br-none" : "bg-surface border border-border text-gray-200 rounded-bl-none"}`}>
+                        <div className={`flex ${isMe ? "justify-end" : "justify-start"} ${esPrimeroDeGrupo ? "mt-2" : "mt-0.5"}`}>
+                          <div className={`max-w-[85%] md:max-w-[70%] px-2.5 py-1.5 shadow-sm ${
+                            isMe
+                              ? `bg-wa-out text-wa-ink ${esPrimeroDeGrupo ? "wa-tail-out rounded-lg rounded-tr-none" : "rounded-lg"}`
+                              : `bg-wa-in text-wa-ink ${esPrimeroDeGrupo ? "wa-tail-in rounded-lg rounded-tl-none" : "rounded-lg"}`
+                          }`}>
                             {(() => {
                               if (isAudioMsg && msg.url_archivo) {
                                 return (
@@ -5572,19 +5428,21 @@ export default function CRMApp() {
                               }
                               return <p className="text-sm whitespace-pre-wrap leading-relaxed">{msg.contenido}</p>;
                             })()}
-                            <div className={`flex items-center gap-1.5 mt-1 ${isMe ? "justify-end" : "justify-start"}`}>
-                              <span className={`text-[9px] ${isMe ? "text-white/75" : "text-gray-500"}`}>{new Date(msg.creado_en).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+                            {/* Hora + doble check de enviado, dentro de la burbuja. */}
+                            <div className="flex items-center gap-1 justify-end mt-0.5">
                               {isAudioMsg && msg.url_archivo && (
                                 <button
                                   type="button"
                                   onClick={() => descargarAudioMensaje(msg, idxMsg)}
                                   disabled={descargandoAudioId === String(msg.id || idxMsg)}
-                                  className={`p-0.5 rounded transition-colors disabled:opacity-50 ${isMe ? "text-white/75 hover:text-white" : "text-gray-500 hover:text-purple-300"}`}
+                                  className="p-0.5 rounded text-wa-mute hover:text-wa-ink transition-colors disabled:opacity-50"
                                   title="Descargar esta nota de voz (OGG)"
                                 >
                                   <Download className={`w-3 h-3 ${descargandoAudioId === String(msg.id || idxMsg) ? "animate-pulse" : ""}`} />
                                 </button>
                               )}
+                              <span className="text-[10px] text-wa-mute">{new Date(msg.creado_en).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+                              {isMe && <CheckCheck className="w-3.5 h-3.5 text-wa-mute flex-shrink-0" aria-label="Enviado" />}
                             </div>
                           </div>
                         </div>
@@ -5593,21 +5451,13 @@ export default function CRMApp() {
                     })}
                     <div ref={messagesEndRef} />
                   </div>
+                  </div>
 
-                  <div className="border-t border-border bg-surface/80 backdrop-blur-md flex flex-col flex-shrink-0">
-                    {/* Barra informativa de cuenta que envía.
-                        REGLA DE DISEÑO: siempre UNA sola línea. Antes, con
-                        etapas largas + el aviso de "En seguimiento", el texto
-                        hacía wrap a 2-3 líneas y empujaba el compositor (con
-                        el botón de audio) fuera de la pantalla en el teléfono.
-                        Ahora cada segmento trunca con "…" y el aviso va
-                        compacto; el detalle completo está en el title. */}
-                    {/* Sin whitespace-nowrap en el contenedor: obligaba a la barra
-                        a medir su texto completo (~610 px), y ese mínimo ensanchaba
-                        la ventana del cliente hasta sacar de la pantalla el panel
-                        de la ficha. Cada segmento trunca con "…" por separado, así
-                        la barra sigue siendo UNA sola línea y además puede encoger. */}
-                    <div className="flex items-center gap-2 px-3 md:px-4 py-0.5 text-[11px] bg-background/50 border-b border-border/40 min-w-0 overflow-hidden">
+                  {/* Compositor estilo WhatsApp: barra de cuenta + campo pill. */}
+                  <div className="bg-wa-deep flex flex-col flex-shrink-0">
+                    {/* Barra informativa de cuenta que envía: siempre UNA sola
+                        línea; cada segmento trunca con "…" por separado. */}
+                    <div className="flex items-center gap-2 px-3 md:px-4 py-1 text-[11px] bg-wa-panel/60 border-b border-wa-line/40 min-w-0 overflow-hidden">
                       {(() => {
                         const et = getEtapa(clienteActual?.estado);
                         const esApi = et?.cuenta_responsable === "meta_business";
@@ -5615,19 +5465,19 @@ export default function CRMApp() {
                         const etapaNombre = et?.nombre || "Nuevo Lead";
                         return (
                           <div
-                            className="flex items-center gap-1.5 text-gray-400 min-w-0 flex-1"
+                            className="flex items-center gap-1.5 text-wa-mute min-w-0 flex-1"
                             title={`Responde desde: ${cuentaTexto} • Etapa: ${etapaNombre}`}
                           >
-                            <span className="text-gray-500 flex-shrink-0">
+                            <span className="text-wa-mute/70 flex-shrink-0">
                               <span className="hidden sm:inline">Responde desde:</span>
                               <span className="sm:hidden">Desde:</span>
                             </span>
-                            <span className={`font-semibold flex items-center gap-1 min-w-0 truncate ${esApi ? "text-indigo-400" : "text-blue-400"}`}>
+                            <span className="font-semibold flex items-center gap-1 min-w-0 truncate text-wa-ink">
                               <span className="flex-shrink-0">{esApi ? "🌐" : "👤"}</span>
                               <span className="hidden sm:inline truncate">{cuentaTexto}</span>
                               <span className="sm:hidden">{esApi ? "API" : "Personal"}</span>
                             </span>
-                            <span className="text-gray-500 min-w-0 truncate">
+                            <span className="text-wa-mute/70 min-w-0 truncate">
                               <span className="hidden sm:inline">• Etapa: </span>
                               <span className="sm:hidden">• </span>
                               {etapaNombre}
@@ -5637,7 +5487,7 @@ export default function CRMApp() {
                       })()}
                       {clienteActual?.en_seguimiento && (
                         <span
-                          className="min-w-0 flex items-center gap-1 text-cyan-400 font-medium flex-shrink"
+                          className="min-w-0 flex items-center gap-1 text-wa-green font-medium flex-shrink"
                           title={
                             estaPendienteSeguimientoHoy(clienteActual)
                               ? "En seguimiento: pendiente para hoy"
@@ -5659,11 +5509,11 @@ export default function CRMApp() {
                       )}
                     </div>
 
-                    <div className="p-2 md:p-3 flex items-center gap-1.5 md:gap-2">
+                    <div className="px-2 md:px-3 py-2 flex items-center gap-1 md:gap-1.5">
                     <input type="file" ref={fileInputRef} className="hidden" onChange={handleFileUpload} accept="image/*,audio/*,video/*,.pdf,.doc,.docx,.xls,.xlsx" />
                     <input type="file" ref={rrFileInputRef} className="hidden" onChange={handleRRFile} accept="audio/*,image/*" />
                     {(isRecording || isPreparingRecording) ? (
-                      <div className="flex-1 bg-red-950/30 border border-red-900/50 rounded-full px-4 py-2 flex items-center justify-between gap-2">
+                      <div className="flex-1 bg-wa-input rounded-full px-4 py-2 flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 text-red-400 text-sm font-medium flex-shrink-0"><span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" /><Mic className="w-4 h-4" /> {isPreparingRecording ? "Preparando micrófono..." : formatTime(recordingTime)}</div>
                         {!isPreparingRecording && (
                           <div className="flex-1 flex items-center justify-center gap-[3px] h-6 px-1 overflow-hidden" aria-hidden="true">
@@ -5673,30 +5523,28 @@ export default function CRMApp() {
                           </div>
                         )}
                         <div className="flex items-center gap-1 flex-shrink-0">
-                          <button onClick={cancelRecording} disabled={!isRecording} className="p-1.5 text-gray-400 hover:text-white rounded-full disabled:opacity-40"><Trash2 className="w-4 h-4" /></button>
-                          <button onClick={stopRecording} disabled={isPreparingRecording || !isRecording} className="p-1.5 text-white bg-red-600 hover:bg-red-500 rounded-full shadow-lg disabled:opacity-40"><Send className="w-4 h-4 ml-0.5" /></button>
+                          <button onClick={cancelRecording} disabled={!isRecording} className="p-1.5 text-wa-mute hover:text-wa-ink rounded-full disabled:opacity-40" title="Cancelar grabación"><Trash2 className="w-4 h-4" /></button>
+                          <button onClick={stopRecording} disabled={isPreparingRecording || !isRecording} className="p-2 text-white bg-wa-green hover:bg-wa-green/90 rounded-full shadow-lg disabled:opacity-40" title="Enviar nota de voz"><Send className="w-4 h-4 ml-0.5" /></button>
                         </div>
                       </div>
                     ) : (
                       <form onSubmit={handleSendMessage} className="flex-1 min-w-0 flex flex-wrap items-center gap-1 md:gap-1.5">
                         {/* size={1}: sin esto el input mide ~360 px de ancho intrínseco
-                            y ese mínimo ensanchaba la ventana del cliente hasta
-                            sacar la ficha fuera de la pantalla. Con flex-1 sigue
-                            ocupando todo el ancho disponible. */}
-                        <input type="text" size={1} value={nuevoMensaje} onChange={(e) => setNuevoMensaje(e.target.value)} placeholder="Escribe un mensaje..." disabled={clienteActual.es_spam || isSending} className="flex-1 min-w-0 bg-background border border-border rounded-full px-3 md:px-4 py-2 md:py-2.5 text-sm text-gray-100 placeholder-gray-500 focus:outline-none focus:border-purple-500 disabled:opacity-50" />
-                        <button type="button" onClick={() => fileInputRef.current?.click()} disabled={clienteActual.es_spam || isSending} className="p-2 md:p-2.5 text-gray-400 hover:text-purple-400 hover:bg-surfaceHover rounded-full transition-colors disabled:opacity-40 flex-shrink-0" title="Enviar archivos"><Paperclip className="w-5 h-5" /></button>
+                            y ese mínimo ensanchaba la ventana del cliente. */}
+                        <input type="text" size={1} value={nuevoMensaje} onChange={(e) => setNuevoMensaje(e.target.value)} placeholder="Escribe un mensaje" disabled={clienteActual.es_spam || isSending} className="flex-1 min-w-0 bg-wa-input border border-transparent rounded-full px-4 py-2.5 text-sm text-wa-ink placeholder-wa-mute focus:outline-none focus:border-wa-green/40 disabled:opacity-50" />
+                        <button type="button" onClick={() => fileInputRef.current?.click()} disabled={clienteActual.es_spam || isSending} className="p-2 text-wa-mute hover:text-wa-ink hover:bg-wa-hover rounded-full transition-colors disabled:opacity-40 flex-shrink-0" title="Enviar archivos"><Paperclip className="w-5 h-5" /></button>
                         <div className="relative flex-shrink-0">
-                          <button type="button" onClick={() => setShowEtapaMenu((v) => !v)} disabled={isSending} className="p-2 md:p-2.5 text-gray-400 hover:text-purple-400 hover:bg-surfaceHover rounded-full transition-colors disabled:opacity-40" title="Cambiar etapa del cliente"><GitBranch className="w-5 h-5" /></button>
+                          <button type="button" onClick={() => setShowEtapaMenu((v) => !v)} disabled={isSending} className="p-2 text-wa-mute hover:text-wa-ink hover:bg-wa-hover rounded-full transition-colors disabled:opacity-40" title="Cambiar etapa del cliente"><GitBranch className="w-5 h-5" /></button>
                           {showEtapaMenu && renderMenuEtapaRapida()}
                         </div>
                         <div className="relative flex-shrink-0">
-                          <button type="button" onClick={abrirMenuRespuestas} disabled={isSending} className="p-2 md:p-2.5 text-gray-400 hover:text-purple-400 hover:bg-surfaceHover rounded-full transition-colors disabled:opacity-40" title="Respuestas rápidas (textos, audios e imágenes para todas las conversaciones)"><Zap className="w-5 h-5" /></button>
+                          <button type="button" onClick={abrirMenuRespuestas} disabled={isSending} className="p-2 text-wa-mute hover:text-wa-ink hover:bg-wa-hover rounded-full transition-colors disabled:opacity-40" title="Respuestas rápidas (textos, audios e imágenes para todas las conversaciones)"><Zap className="w-5 h-5" /></button>
                           {showRespuestasMenu && renderMenuRespuestasRapidas()}
                         </div>
                         {nuevoMensaje.trim() ? (
-                          <button type="submit" disabled={isSending} className="bg-purple-600 hover:bg-purple-700 text-white p-2 md:p-2.5 rounded-full transition-colors disabled:opacity-50 flex-shrink-0"><Send className="w-5 h-5" /></button>
+                          <button type="submit" disabled={isSending} className="bg-wa-green hover:bg-wa-green/90 text-white p-2.5 rounded-full transition-colors disabled:opacity-50 flex-shrink-0" title="Enviar mensaje"><Send className="w-5 h-5" /></button>
                         ) : (
-                          <button type="button" onClick={startRecording} disabled={clienteActual.es_spam || isSending || isPreparingRecording} className="bg-surface border border-border text-purple-400 hover:bg-purple-600 hover:text-white hover:border-purple-600 p-2 md:p-2.5 rounded-full transition-colors disabled:opacity-50 flex-shrink-0" aria-label="Grabar nota de voz"><Mic className="w-5 h-5" /></button>
+                          <button type="button" onClick={startRecording} disabled={clienteActual.es_spam || isSending || isPreparingRecording} className="bg-wa-green hover:bg-wa-green/90 text-white p-2.5 rounded-full transition-colors disabled:opacity-50 flex-shrink-0" aria-label="Grabar nota de voz" title="Grabar nota de voz"><Mic className="w-5 h-5" /></button>
                         )}
                         {sendNotice && <p className="w-full text-xs text-amber-400 px-2">{sendNotice}</p>}
                         {sendError && <p className="w-full text-xs text-red-400 px-2">{sendError}</p>}

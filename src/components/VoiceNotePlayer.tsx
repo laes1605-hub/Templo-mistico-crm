@@ -513,7 +513,7 @@ export default function VoiceNotePlayer({ src, isMe }: { src: string; isMe: bool
           disabled={cargando}
           aria-label={isPlaying ? "Pausar nota de voz" : "Reproducir nota de voz"}
           className={`flex-shrink-0 w-9 h-9 rounded-full flex items-center justify-center transition-colors shadow-sm disabled:opacity-60 ${
-            isMe ? "bg-white/25 hover:bg-white/35 text-white" : "bg-purple-600 hover:bg-purple-500 text-white"
+            isMe ? "bg-wa-ink/15 hover:bg-wa-ink/25 text-wa-ink" : "bg-wa-green hover:bg-wa-green/90 text-white"
           }`}
         >
           {isPlaying ? (
@@ -535,16 +535,16 @@ export default function VoiceNotePlayer({ src, isMe }: { src: string; isMe: bool
                 className={`w-[3px] rounded-full flex-shrink-0 transition-colors ${
                   i < playedBars
                     ? isMe
-                      ? "bg-white"
-                      : "bg-purple-400"
+                      ? "bg-wa-ink"
+                      : "bg-wa-green"
                     : isMe
-                      ? "bg-white/40"
-                      : "bg-gray-700"
+                      ? "bg-wa-ink/40"
+                      : "bg-wa-mute/40"
                 }`}
               />
             ))}
           </div>
-          <div className={`flex items-center justify-between text-[10px] leading-none mt-1 ${isMe ? "text-white/75" : "text-gray-500"}`}>
+          <div className={`flex items-center justify-between text-[10px] leading-none mt-1 ${isMe ? "text-wa-ink/70" : "text-wa-mute"}`}>
             <span>{formatClock(currentTime)}</span>
             <span>{hasDuration ? formatClock(duration) : cargando ? "…" : "0:00"}</span>
           </div>
@@ -558,8 +558,8 @@ export default function VoiceNotePlayer({ src, isMe }: { src: string; isMe: bool
           aria-label={`Nota de voz, velocidad ${speed}x`}
           className={`flex-shrink-0 w-9 h-9 rounded-full flex flex-col items-center justify-center transition-colors ${
             isMe
-              ? "bg-white/10 hover:bg-white/20 text-white"
-              : "bg-purple-950/60 hover:bg-purple-900/60 text-purple-300 border border-purple-800/40"
+              ? "bg-wa-ink/10 hover:bg-wa-ink/20 text-wa-ink"
+              : "bg-wa-deep hover:bg-wa-hover text-wa-mute border border-wa-line"
           }`}
         >
           <Mic className="w-4 h-4" />
@@ -571,7 +571,7 @@ export default function VoiceNotePlayer({ src, isMe }: { src: string; isMe: bool
           explicación. Ahora dice qué pasó y deja reintentar. */}
       {error && (
         <div
-          className={`flex items-center gap-1.5 text-[10px] leading-tight px-1 ${isMe ? "text-white/85" : "text-red-300"}`}
+          className={`flex items-center gap-1.5 text-[10px] leading-tight px-1 ${isMe ? "text-wa-ink/85" : "text-red-300"}`}
           role="alert"
         >
           <AlertCircle className="w-3 h-3 flex-shrink-0" />
@@ -579,7 +579,7 @@ export default function VoiceNotePlayer({ src, isMe }: { src: string; isMe: bool
           <button
             type="button"
             onClick={() => { setError(null); setIntento((n) => n + 1); }}
-            className={`flex items-center gap-0.5 underline flex-shrink-0 ${isMe ? "hover:text-white" : "hover:text-red-200"}`}
+            className={`flex items-center gap-0.5 underline flex-shrink-0 ${isMe ? "hover:text-wa-ink" : "hover:text-red-200"}`}
           >
             <RotateCw className="w-3 h-3" /> Reintentar
           </button>

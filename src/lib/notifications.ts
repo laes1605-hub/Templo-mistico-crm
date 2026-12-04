@@ -151,8 +151,18 @@ function hashId(s: string): number {
   return Math.abs(h) || 1;
 }
 
-/** Muestra una notificación inmediata (mensaje nuevo, aviso, etc.) */
-export async function notify(title: string, body: string, tag?: string, channelId: string = NOTIFICATION_CHANNELS.GENERAL) {
+/**
+ * Muestra una notificación inmediata (mensaje nuevo, aviso, etc.) con el
+ * formato de WhatsApp: título = nombre del contacto, cuerpo = vista previa
+ * del mensaje y, en la web, la foto del contacto como icono.
+ */
+export async function notify(
+  title: string,
+  body: string,
+  tag?: string,
+  channelId: string = NOTIFICATION_CHANNELS.GENERAL,
+  opciones?: { icon?: string | null },
+) {
   if (!getNotifPref()) return;
   if (!(await hasNotificationPermission())) return;
   try {
@@ -175,7 +185,14 @@ export async function notify(title: string, body: string, tag?: string, channelI
         ],
       });
     } else {
-      const n = new Notification(title, { body, tag, icon: "/icons/icon-192x192.png" });
+      const n = new Notification(title, {
+        body,
+        tag,
+        icon: opciones?.icon || "/icons/icon-192x192.png",
+        // Con el mismo tag (mismo chat), cada mensaje vuelve a sonar/mostrarse
+        // en vez de quedar silenciado como reemplazo, igual que WhatsApp.
+        ...(tag ? { renotify: true } : {}),
+      } as NotificationOptions);
       n.onclick = () => {
         window.focus();
         n.close();
@@ -183,6 +200,42 @@ export async function notify(title: string, body: string, tag?: string, channelI
     }
   } catch (e) {
     console.warn("No se pudo mostrar la notificación:", e);
+  }
+}
+
+// ===================== SONIDO DE AVISO (estilo WhatsApp) =====================
+// Un "pop" corto de dos notas generado con WebAudio: no necesita archivos de
+// audio ni permisos. Suena junto al aviso flotante dentro de la app.
+let avisoAudioCtx: AudioContext | null = null;
+
+export function reproducirPopAviso() {
+  try {
+    if (typeof window === "undefined") return;
+    const AC: typeof AudioContext | undefined =
+      window.AudioContext || (window as any).webkitAudioContext;
+    if (!AC) return;
+    avisoAudioCtx = avisoAudioCtx || new AC();
+    if (avisoAudioCtx.state === "suspended") void avisoAudioCtx.resume();
+    const ctx = avisoAudioCtx;
+    const t = ctx.currentTime;
+    ([
+      [740, 0],
+      [1180, 0.09],
+    ] as const).forEach(([freq, offset]) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, t + offset);
+      gain.gain.exponentialRampToValueAtTime(0.16, t + offset + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + offset + 0.17);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t + offset);
+      osc.stop(t + offset + 0.2);
+    });
+  } catch {
+    // Sin audio (política de autoplay del navegador, etc.): el aviso se ve igual.
   }
 }
 

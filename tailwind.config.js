@@ -47,6 +47,23 @@ module.exports = {
         violet: varScale("accent", SHADES),
         // Paletas semánticas adaptables al tema
         ...semanticColors,
+        // Paleta fija de la experiencia de chat estilo WhatsApp
+        // (variables en globals.css; cambian solas en modo claro).
+        wa: {
+          bg: "rgb(var(--wa-bg) / <alpha-value>)",
+          panel: "rgb(var(--wa-panel) / <alpha-value>)",
+          deep: "rgb(var(--wa-deep) / <alpha-value>)",
+          hover: "rgb(var(--wa-hover) / <alpha-value>)",
+          active: "rgb(var(--wa-active) / <alpha-value>)",
+          line: "rgb(var(--wa-line) / <alpha-value>)",
+          ink: "rgb(var(--wa-ink) / <alpha-value>)",
+          mute: "rgb(var(--wa-mute) / <alpha-value>)",
+          green: "rgb(var(--wa-green) / <alpha-value>)",
+          out: "rgb(var(--wa-out) / <alpha-value>)",
+          in: "rgb(var(--wa-in) / <alpha-value>)",
+          input: "rgb(var(--wa-input) / <alpha-value>)",
+          "badge-ink": "rgb(var(--wa-badge-ink) / <alpha-value>)",
+        },
       },
       boxShadow: {
         card: "0 1px 2px rgb(var(--tm-shadow) / calc(var(--tm-shadow-strength) * 0.6)), 0 1px 3px rgb(var(--tm-shadow) / calc(var(--tm-shadow-strength) * 0.4))",

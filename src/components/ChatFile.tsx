@@ -46,17 +46,17 @@ export default function ChatFile({
       tabIndex={0}
       className={`flex items-center gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
         isMe
-          ? "bg-white/10 hover:bg-white/20 border-white/20 text-white"
-          : "bg-surface hover:bg-surfaceHover border-border text-gray-200"
+          ? "bg-wa-ink/10 hover:bg-wa-ink/20 border-wa-ink/20 text-wa-ink"
+          : "bg-wa-deep hover:bg-wa-hover border-wa-line text-wa-ink"
       }`}
       title="Toca para abrir o descargar el archivo"
     >
-      <div className={`p-2 rounded-lg flex items-center justify-center ${isMe ? "bg-white/20 text-white" : "bg-purple-950/60 text-purple-300 border border-purple-800/40"}`}>
+      <div className={`p-2 rounded-lg flex items-center justify-center ${isMe ? "bg-wa-ink/20 text-wa-ink" : "bg-wa-green/15 text-wa-green border border-wa-green/30"}`}>
         {getIcon()}
       </div>
       <div className="flex-1 min-w-0 pr-1">
         <p className="text-xs font-semibold truncate leading-tight">{name}</p>
-        <p className={`text-[10px] mt-0.5 uppercase font-medium ${isMe ? "text-white/70" : "text-gray-400"}`}>
+        <p className={`text-[10px] mt-0.5 uppercase font-medium ${isMe ? "text-wa-ink/70" : "text-wa-mute"}`}>
           {ext ? `Archivo .${ext}` : "Documento adjunto"}
         </p>
       </div>
@@ -67,8 +67,8 @@ export default function ChatFile({
         aria-label="Descargar archivo"
         className={`p-1.5 rounded-lg transition-colors flex-shrink-0 ${
           isMe
-            ? "bg-white/20 hover:bg-white/30 text-white"
-            : "bg-purple-600 hover:bg-purple-500 text-white"
+            ? "bg-wa-ink/20 hover:bg-wa-ink/30 text-wa-ink"
+            : "bg-wa-green hover:bg-wa-green/90 text-white"
         }`}
       >
         {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}

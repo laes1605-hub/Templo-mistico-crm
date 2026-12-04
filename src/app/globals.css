@@ -40,6 +40,105 @@
   --safe-area-inset-left: env(safe-area-inset-left, 0px);
 }
 
+/* ===================== PALETA WHATSAPP =====================
+   Colores fijos de la experiencia de chat (bandeja, conversación y
+   avisos), calcados de WhatsApp en sus dos modos. No pasan por el
+   remapeo de _colors.generated.css: las burbujas y el verde se ven
+   igual sin importar el acento elegido para el resto del CRM. */
+:root {
+  --wa-bg: 11 20 26;          /* fondo del chat #0b141a */
+  --wa-panel: 17 27 33;       /* panel de la lista #111b21 */
+  --wa-deep: 32 44 51;        /* cabeceras y burbuja entrante #202c33 */
+  --wa-hover: 32 44 51;       /* hover de fila #202c33 */
+  --wa-active: 42 57 66;      /* fila seleccionada #2a3942 */
+  --wa-line: 34 45 52;        /* divisores #222d34 */
+  --wa-ink: 233 237 239;      /* texto principal #e9edef */
+  --wa-mute: 134 150 160;     /* texto secundario #8696a0 */
+  --wa-green: 0 168 132;      /* verde WhatsApp #00a884 */
+  --wa-out: 0 92 75;          /* burbuja propia #005c4b */
+  --wa-in: 32 44 51;          /* burbuja del cliente #202c33 */
+  --wa-input: 42 57 66;       /* campo de escritura #2a3942 */
+  --wa-badge-ink: 17 27 33;   /* número dentro del badge verde */
+  --wa-doodle: 233 237 239;   /* color de los dibujos del wallpaper */
+  --wa-doodle-alpha: 0.04;
+}
+
+html.light {
+  --wa-bg: 239 234 226;       /* #efeae2 */
+  --wa-panel: 255 255 255;
+  --wa-deep: 240 242 245;     /* #f0f2f5 */
+  --wa-hover: 245 246 246;    /* #f5f6f6 */
+  --wa-active: 240 242 245;
+  --wa-line: 233 237 239;     /* #e9edef */
+  --wa-ink: 17 27 33;         /* #111b21 */
+  --wa-mute: 102 119 129;     /* #667781 */
+  --wa-green: 0 168 132;
+  --wa-out: 217 253 211;      /* #d9fdd3 */
+  --wa-in: 255 255 255;
+  --wa-input: 255 255 255;
+  --wa-badge-ink: 255 255 255;
+  --wa-doodle: 84 101 111;    /* #54656f */
+  --wa-doodle-alpha: 0.055;
+}
+
+/* Wallpaper del chat: patrón de dibujos místicos (lunas, estrellas,
+   planetas) muy tenue sobre el fondo, como el papel tapiz de WhatsApp
+   pero con el sello del Templo. */
+.wa-wallpaper {
+  background-color: rgb(var(--wa-bg));
+  position: relative;
+}
+
+/* El color del patrón se controla con una máscara: el SVG va en blanco y
+   se tiñe con --wa-doodle para verse igual de sutil en claro y oscuro. */
+.wa-wallpaper::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-color: rgb(var(--wa-doodle) / var(--wa-doodle-alpha));
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='260' height='260' viewBox='0 0 260 260'%3E%3Cg fill='%23ffffff'%3E%3Cpath d='M42 30a16 16 0 1 0 12 27 13 13 0 0 1-12-27z'/%3E%3Cpath d='M170 22l3.2 9.8 9.8 3.2-9.8 3.2-3.2 9.8-3.2-9.8-9.8-3.2 9.8-3.2z'/%3E%3Cpath d='M96 96l2.4 7.6 7.6 2.4-7.6 2.4-2.4 7.6-2.4-7.6-7.6-2.4 7.6-2.4z'/%3E%3Cpath d='M212 118a9 9 0 1 0 .1 0zm-14 4c4-6 24-6 28 0-4 6-24 6-28 0z' fill-rule='evenodd'/%3E%3Cpath d='M38 168c5-7 17-7 22 0-5 7-17 7-22 0zm11-3a3 3 0 1 0 .1 0z' fill-rule='evenodd'/%3E%3Cpath d='M150 178a11 11 0 1 0 8 19 9 9 0 0 1-8-19z'/%3E%3Cpath d='M226 210l2 6 6 2-6 2-2 6-2-6-6-2 6-2z'/%3E%3Cpath d='M74 224l1.8 5.2 5.2 1.8-5.2 1.8-1.8 5.2-1.8-5.2-5.2-1.8 5.2-1.8z'/%3E%3Ccircle cx='128' cy='52' r='2'/%3E%3Ccircle cx='206' cy='72' r='2'/%3E%3Ccircle cx='20' cy='110' r='2'/%3E%3Ccircle cx='120' cy='150' r='2'/%3E%3Ccircle cx='244' cy='160' r='2'/%3E%3Ccircle cx='100' cy='200' r='2'/%3E%3Ccircle cx='190' cy='244' r='2'/%3E%3Ccircle cx='40' cy='250' r='2'/%3E%3C/g%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='260' height='260' viewBox='0 0 260 260'%3E%3Cg fill='%23ffffff'%3E%3Cpath d='M42 30a16 16 0 1 0 12 27 13 13 0 0 1-12-27z'/%3E%3Cpath d='M170 22l3.2 9.8 9.8 3.2-9.8 3.2-3.2 9.8-3.2-9.8-9.8-3.2 9.8-3.2z'/%3E%3Cpath d='M96 96l2.4 7.6 7.6 2.4-7.6 2.4-2.4 7.6-2.4-7.6-7.6-2.4 7.6-2.4z'/%3E%3Cpath d='M212 118a9 9 0 1 0 .1 0zm-14 4c4-6 24-6 28 0-4 6-24 6-28 0z' fill-rule='evenodd'/%3E%3Cpath d='M38 168c5-7 17-7 22 0-5 7-17 7-22 0zm11-3a3 3 0 1 0 .1 0z' fill-rule='evenodd'/%3E%3Cpath d='M150 178a11 11 0 1 0 8 19 9 9 0 0 1-8-19z'/%3E%3Cpath d='M226 210l2 6 6 2-6 2-2 6-2-6-6-2 6-2z'/%3E%3Cpath d='M74 224l1.8 5.2 5.2 1.8-5.2 1.8-1.8 5.2-1.8-5.2-5.2-1.8 5.2-1.8z'/%3E%3Ccircle cx='128' cy='52' r='2'/%3E%3Ccircle cx='206' cy='72' r='2'/%3E%3Ccircle cx='20' cy='110' r='2'/%3E%3Ccircle cx='120' cy='150' r='2'/%3E%3Ccircle cx='244' cy='160' r='2'/%3E%3Ccircle cx='100' cy='200' r='2'/%3E%3Ccircle cx='190' cy='244' r='2'/%3E%3Ccircle cx='40' cy='250' r='2'/%3E%3C/g%3E%3C/svg%3E");
+  -webkit-mask-size: 260px 260px;
+  mask-size: 260px 260px;
+}
+
+/* Colita de la burbuja (solo la primera de cada grupo, como WhatsApp). */
+.wa-tail-out,
+.wa-tail-in {
+  position: relative;
+}
+.wa-tail-out::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: -7px;
+  width: 8px;
+  height: 13px;
+  background: rgb(var(--wa-out));
+  clip-path: polygon(0 0, 100% 0, 0 100%);
+}
+.wa-tail-in::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -7px;
+  width: 8px;
+  height: 13px;
+  background: rgb(var(--wa-in));
+  clip-path: polygon(0 0, 100% 0, 100% 100%);
+}
+
+/* Aviso flotante estilo WhatsApp (heads-up dentro de la app). */
+@keyframes wa-toast-in {
+  from { opacity: 0; transform: translateY(-14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.wa-toast {
+  animation: wa-toast-in 0.22s ease-out;
+}
+
 /* ===================== BASE ===================== */
 body {
   background-color: rgb(var(--tm-background));

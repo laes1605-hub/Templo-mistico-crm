@@ -24,6 +24,7 @@
     "simular:recordatorios": "node scripts/simular-recordatorios.mjs",
     "test:tiempo": "node scripts/prueba-tiempo-chat.mjs",
     "test:buscador": "node scripts/prueba-buscador-global.mjs",
+    "test:cartera": "node scripts/prueba-cartera.mjs",
     "test:contactos": "sucrase-node scripts/prueba-contacto-telefono.ts",
     "test:contactos-web": "sucrase-node scripts/prueba-contacto-web.ts",
     "test:eliminar": "sucrase-node scripts/prueba-eliminar-cliente.ts",

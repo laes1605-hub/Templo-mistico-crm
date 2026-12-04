@@ -49,6 +49,23 @@ import {
   ubicacionDeConversacion,
 } from "../lib/buscador-global";
 import {
+  asegurarClienteEnLista,
+  construirFilasCartera,
+  construirMapaClientes,
+  diasHastaFecha,
+  esErrorColumnaOpcionalPagos,
+  esPagoCancelado,
+  esPagoPagado,
+  esPagoPendiente,
+  fechaHoyLocalISO,
+  fechaVencimientoMs,
+  formatearFechaPago,
+  fusionarPagos,
+  idsClientesFaltantesEnLista,
+  normalizarFechaISO,
+  obtenerTodasLasFilasPaginadas,
+} from "../lib/cartera";
+import {
   getNotifPref,
   initializeNotificationChannels,
   isNative,
@@ -248,6 +265,8 @@ export default function CRMApp() {
   
   const [todosPagos, setTodosPagos] = useState<any[]>([]);
   const [todosClientes, setTodosClientes] = useState<any[]>([]);
+  const todosClientesRef = useRef<any[]>([]);
+  useEffect(() => { todosClientesRef.current = todosClientes; }, [todosClientes]);
   const [todasTareas, setTodosTareas] = useState<any[]>([]);
   const [tareasCliente, setTareasCliente] = useState<any[]>([]);
   const [pagosCliente, setPagosCliente] = useState<any[]>([]);
@@ -413,7 +432,9 @@ export default function CRMApp() {
   const [vencidosAuto, setVencidosAuto] = useState(true);
 
   // CARTERA POR COBRAR (control de próximos pagos)
-  const [carteraGrupoFiltro, setCarteraGrupoFiltro] = useState<"personal" | "templo" | "todas">("personal");
+  // Por defecto "todas" para que salgan TODOS los clientes con cobro pendiente
+  // sin ocultar los de WhatsApp API (grupo "templo") ni los de Personal.
+  const [carteraGrupoFiltro, setCarteraGrupoFiltro] = useState<"personal" | "templo" | "todas">("todas");
   const [nowTick, setNowTick] = useState<number>(Date.now());
   const [expandedCarteraCliente, setExpandedCarteraCliente] = useState<string | null>(null);
   const [abonoModalCliente, setAbonoModalCliente] = useState<any | null>(null); // { cliente, proximoPago }
@@ -609,6 +630,14 @@ export default function CRMApp() {
     fetchCampanasAds();
     fetchAccountInfo();
     if (segmentacionesGuardadas.length === 0) fetchSegmentaciones();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
+
+  // Al abrir la pestaña de Cartera, trae todos los pagos y clientes frescos
+  useEffect(() => {
+    if (tab !== "cartera") return;
+    void fetchTodosPagos();
+    void fetchTodosClientes();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
 
@@ -1344,12 +1373,7 @@ export default function CRMApp() {
 
   // ===================== CARTERA POR COBRAR: HELPERS =====================
   function diasHasta(fechaISO: string): number {
-    if (!fechaISO) return 9999;
-    const hoy = new Date();
-    hoy.setHours(0, 0, 0, 0);
-    const f = new Date(fechaISO.length <= 10 ? `${fechaISO}T00:00:00` : fechaISO);
-    f.setHours(0, 0, 0, 0);
-    return Math.round((f.getTime() - hoy.getTime()) / 86400000);
+    return diasHastaFecha(fechaISO, nowTick) ?? 9999;
   }
 
   function getGrupoCliente(cliente: any): "personal" | "templo" {
@@ -1361,20 +1385,25 @@ export default function CRMApp() {
     return "personal";
   }
 
-  const clientePorId = (id: string) => todosClientes.find((c) => c.id === id);
+  const mapaClientesUnificado = React.useMemo(
+    () => construirMapaClientes({ todosClientes, conversaciones, clienteActual }),
+    [todosClientes, conversaciones, clienteActual],
+  );
+  const clientePorId = (id: string) => mapaClientesUnificado.get(String(id));
 
   // Registrar un abono: se descuenta del/los pagos pendientes más antiguos y
   // se actualiza automáticamente la fecha del siguiente pago.
   async function registrarAbono(clienteId: string, montoAbono: number) {
     if (!(montoAbono > 0)) return;
     const pendientes = todosPagos
-      .filter((p) => p.cliente_id === clienteId && p.estado === "pendiente")
-      .sort((a, b) => new Date(a.fecha_vencimiento).getTime() - new Date(b.fecha_vencimiento).getTime());
+      .filter((p) => String(p.cliente_id) === String(clienteId) && esPagoPendiente(p))
+      .sort((a, b) => fechaVencimientoMs(a.fecha_vencimiento) - fechaVencimientoMs(b.fecha_vencimiento));
     if (pendientes.length === 0) return;
     // El abono se aplica solo en la divisa del pago más antiguo (no se mezclan divisas)
     const monedaAbono = pendientes[0].moneda || "COP";
     let restante = montoAbono;
     const tareas: any[] = [];
+    const hoyISO = fechaHoyLocalISO();
     for (const pago of pendientes) {
       if (restante <= 0) break;
       if ((pago.moneda || "COP") !== monedaAbono) break;
@@ -1384,7 +1413,7 @@ export default function CRMApp() {
         tareas.push(
           supabase
             .from("pagos")
-            .update({ estado: "pagado", fecha_pago: new Date().toISOString().split("T")[0] })
+            .update({ estado: "pagado", fecha_pago: hoyISO })
             .eq("id", pago.id)
         );
         restante -= montoPago;
@@ -1403,7 +1432,10 @@ export default function CRMApp() {
       }
     }
     await Promise.all(tareas);
-    fetchTodosPagos();
+    await fetchTodosPagos();
+    if (clienteActual && String(clienteActual.id) === String(clienteId)) {
+      void fetchPagos(clienteId);
+    }
     setAbonoModalCliente(null);
     setAbonoMonto("");
   }
@@ -1412,23 +1444,27 @@ export default function CRMApp() {
   async function reprogramarPago(pagoId: string, nuevaFecha: string) {
     if (!nuevaFecha) return;
     await supabase.from("pagos").update({ fecha_vencimiento: nuevaFecha }).eq("id", pagoId);
+    setTodosPagos((prev) => prev.map((p) => (p.id === pagoId ? { ...p, fecha_vencimiento: nuevaFecha } : p)));
+    setPagosCliente((prev) => prev.map((p) => (p.id === pagoId ? { ...p, fecha_vencimiento: nuevaFecha } : p)));
     setReprogramarModal(null);
     setNuevaFechaPago("");
-    fetchTodosPagos();
+    void fetchTodosPagos();
   }
 
   // Eliminar de la cartera por abandono: cancela/borra los pendientes y archiva al cliente
   async function abandonarCartera(cliente: any) {
     const nombre = getDisplayName(cliente);
     if (!confirm(`¿Eliminar a "${nombre}" de la cartera por abandono?\n\nSe eliminarán sus pagos pendientes y el cliente quedará archivado.`)) return;
-    const pendientes = todosPagos.filter((p) => p.cliente_id === cliente.id && p.estado === "pendiente");
+    const pendientes = todosPagos.filter((p) => String(p.cliente_id) === String(cliente.id) && esPagoPendiente(p));
     let fallbackDelete = false;
     for (const p of pendientes) {
       const { error } = await supabase.from("pagos").update({ estado: "cancelado" }).eq("id", p.id);
       if (error) fallbackDelete = true;
     }
     if (fallbackDelete) {
-      await supabase.from("pagos").delete().eq("cliente_id", cliente.id).eq("estado", "pendiente");
+      for (const p of pendientes) {
+        await supabase.from("pagos").delete().eq("id", p.id);
+      }
     }
     await supabase.from("clientes").update({
       notas_personales: `${cliente.notas_personales ? cliente.notas_personales + "\n" : ""}[${new Date().toLocaleDateString("es-CO")}] ⚠️ Abandonó cartera (pagos pendientes eliminados, cliente archivado)`,
@@ -1440,9 +1476,9 @@ export default function CRMApp() {
       fecha_archivado: new Date().toISOString(),
       motivo_archivado: "abandono_cartera",
     }).eq("cliente_id", cliente.id);
-    fetchTodosPagos();
-    fetchTodosClientes();
-    fetchConversaciones();
+    void fetchTodosPagos();
+    void fetchTodosClientes();
+    void fetchConversaciones();
   }
 
   // ===================== MENSAJES NO LEÍDOS =====================
@@ -2094,12 +2130,42 @@ export default function CRMApp() {
   }
 
   async function fetchTodosPagos() {
-    const { data } = await supabase.from("pagos").select("*");
-    if (data) setTodosPagos(data);
+    const { data, error } = await obtenerTodasLasFilasPaginadas(async (desde, hasta) =>
+      await supabase.from("pagos").select("*").order("id", { ascending: true }).range(desde, hasta)
+    );
+    if (error) {
+      console.error("Error cargando pagos:", error);
+      return;
+    }
+    setTodosPagos(data);
+    // Si algún pago pertenece a un cliente que aún no está en todosClientes
+    // (p. ej. recién creado), traemos su ficha de inmediato para que no falte en Cartera.
+    const faltantes = idsClientesFaltantesEnLista(data, todosClientesRef.current);
+    if (faltantes.length > 0) {
+      const encontrados: any[] = [];
+      for (let i = 0; i < faltantes.length; i += 200) {
+        const lote = faltantes.slice(i, i + 200);
+        const { data: cliData } = await supabase.from("clientes").select("*").in("id", lote);
+        if (cliData && cliData.length > 0) encontrados.push(...cliData);
+      }
+      if (encontrados.length > 0) {
+        setTodosClientes((prev) => {
+          let next = prev;
+          for (const c of encontrados) next = asegurarClienteEnLista(next, c);
+          return next;
+        });
+      }
+    }
   }
   async function fetchTodosClientes() {
-    const { data } = await supabase.from("clientes").select("*");
-    if (data) setTodosClientes(data);
+    const { data, error } = await obtenerTodasLasFilasPaginadas(async (desde, hasta) =>
+      await supabase.from("clientes").select("*").order("id", { ascending: true }).range(desde, hasta)
+    );
+    if (error) {
+      console.error("Error cargando clientes:", error);
+      return;
+    }
+    setTodosClientes(data);
   }
   async function fetchTodasTareas() {
     const { data } = await supabase.from("tareas").select("*, clientes(*)").order("fecha_vencimiento", { ascending: true });
@@ -4386,7 +4452,11 @@ export default function CRMApp() {
     e.preventDefault();
     if (!clienteActual || !montoTotal) return;
     const t = parseFloat(montoTotal);
-    const fBase = fechaInicial ? new Date(fechaInicial) : new Date();
+    if (!Number.isFinite(t) || t <= 0) {
+      alert("Ingresa un monto válido mayor a 0.");
+      return;
+    }
+    const fechaUnicaISO = normalizarFechaISO(fechaInicial) || fechaHoyLocalISO();
     const comisionNum = parseFloat(comisionPago) || 0;
     const tasaNum = parseFloat(tasaCambioPago) || obtenerTasaPorMoneda(monedaPago);
     const montoConvertido = convertirACOP(t, monedaPago, tasaNum, comisionNum);
@@ -4401,7 +4471,7 @@ export default function CRMApp() {
         moneda: monedaPago,
         comision_porcentaje: comisionNum,
         tasa_cambio: tasaNum,
-        fecha_vencimiento: fBase.toISOString().split("T")[0], 
+        fecha_vencimiento: fechaUnicaISO, 
         estado: "pendiente", 
         metodo_pago: metodoPago, 
         notas: notaPago || `Pago único ${monedaPago}` 
@@ -4412,7 +4482,7 @@ export default function CRMApp() {
       const mCuotaConvertida = convertirACOP(mCuota, monedaPago, tasaNum, comisionNum);
       // Cada cuota tiene SU fecha editable (por defecto una por mes desde la
       // primera). Si falta alguna se pide completarla antes de guardar.
-      const fechas = [fechaInicial, ...fechasCuotas.slice(1, n)];
+      const fechas = [fechaInicial, ...fechasCuotas.slice(1, n)].map((f) => normalizarFechaISO(f) || "");
       while (fechas.length < n) fechas.push("");
       const faltantes = fechas.map((f, i) => (!f ? i + 1 : null)).filter((x): x is number => x !== null);
       if (faltantes.length > 0) {
@@ -4436,13 +4506,14 @@ export default function CRMApp() {
       }
     }
 
-    // Intentar insertar con nuevos campos, fallback a campos antiguos si falla
-    let data, error;
+    // Intentar insertar con nuevos campos, fallback a campos antiguos si faltan columnas de divisas
+    let data: any[] | null = null;
+    let error: any = null;
     try {
       const result = await supabase.from("pagos").insert(arr).select();
       data = result.data;
       error = result.error;
-      if (error && error.message.includes("moneda")) {
+      if (error && esErrorColumnaOpcionalPagos(error)) {
         // Fallback sin divisas
         const arrFallback = arr.map(p => ({
           cliente_id: p.cliente_id,
@@ -4456,32 +4527,47 @@ export default function CRMApp() {
         data = result2.data;
         error = result2.error;
       }
-    } catch (e) {
-      console.error(e);
+    } catch (err) {
+      error = err;
+      console.error("Error inesperado al agregar cobro:", err);
+    }
+
+    if (error || !data || data.length === 0) {
+      console.error("Error guardando cobro en Supabase:", error);
+      alert(`No se pudo guardar el cobro${error?.message ? `: ${error.message}` : ""}. Intenta de nuevo.`);
+      return;
     }
 
     await supabase.from("clientes").update({ total_cobro: t }).eq("id", clienteActual.id);
-    if (data) { 
-      setPagosCliente([...pagosCliente, ...data]); 
-      setMontoTotal(""); 
-      setFechaInicial(""); 
-      setFechasCuotas([]); 
-      setNotaPago(""); 
-      setTipoPago("unico");
+    const clienteActualizado = { ...clienteActual, total_cobro: t };
+    setClienteActual(clienteActualizado);
+    setTodosClientes((prev) => asegurarClienteEnLista(prev, clienteActualizado));
+    setPagosCliente((prev) => fusionarPagos(prev, data!));
+    setTodosPagos((prev) => fusionarPagos(prev, data!));
+    setMontoTotal(""); 
+    setFechaInicial(""); 
+    setFechasCuotas([]); 
+    setNotaPago(""); 
+    setTipoPago("unico");
+    if (clienteActual.es_spam === true) {
+      alert("Cobro guardado. Ten en cuenta que este cliente está marcado como Spam y no aparecerá en Cartera hasta quitarle Spam.");
     }
-    fetchTodosPagos();
+    await fetchTodosPagos();
   }
 
   async function marcarPago(id: string, est: string) {
-    const nest = est === "pagado" ? "pendiente" : "pagado";
-    await supabase.from("pagos").update({ estado: nest, fecha_pago: nest === "pagado" ? new Date().toISOString().split("T")[0] : null }).eq("id", id);
-    setPagosCliente(pagosCliente.map((p) => (p.id === id ? { ...p, estado: nest } : p))); 
-    fetchTodosPagos();
+    const nest = esPagoPagado({ estado: est }) ? "pendiente" : "pagado";
+    const fechaPago = nest === "pagado" ? fechaHoyLocalISO() : null;
+    await supabase.from("pagos").update({ estado: nest, fecha_pago: fechaPago }).eq("id", id);
+    setPagosCliente((prev) => prev.map((p) => (p.id === id ? { ...p, estado: nest, fecha_pago: fechaPago } : p))); 
+    setTodosPagos((prev) => prev.map((p) => (p.id === id ? { ...p, estado: nest, fecha_pago: fechaPago } : p)));
+    void fetchTodosPagos();
   }
   async function eliminarPago(id: string) {
     await supabase.from("pagos").delete().eq("id", id);
-    setPagosCliente(pagosCliente.filter((p) => p.id !== id)); 
-    fetchTodosPagos();
+    setPagosCliente((prev) => prev.filter((p) => p.id !== id)); 
+    setTodosPagos((prev) => prev.filter((p) => p.id !== id));
+    void fetchTodosPagos();
   }
 
   // Etapas retiradas/eliminadas manualmente del pipeline: se persisten en localStorage
@@ -4744,7 +4830,7 @@ export default function CRMApp() {
   // Cartera solo lista clientes (no spam) con algún pago pendiente.
   function clienteEstaEnCartera(cliente: any): boolean {
     if (!cliente?.id || cliente.es_spam === true) return false;
-    return todosPagos.some((p) => p.cliente_id === cliente.id && p.estado === "pendiente");
+    return todosPagos.some((p) => String(p.cliente_id) === String(cliente.id) && esPagoPendiente(p));
   }
 
   // Lleva a la ficha de cobro del cliente en Cartera (el buscador de Cartera
@@ -4847,38 +4933,18 @@ export default function CRMApp() {
   const consultaCartera = React.useMemo(() => analizarConsulta(searchCartera), [searchCartera]);
   const buscandoEnCartera = consultaCartera.activa;
 
-  const clientesCartera = todosClientes
-    .filter((c) => !c.es_spam && (buscandoEnCartera || carteraGrupoOk(c)))
-    .map((cliente) => {
-      const pagosCliente = todosPagos.filter((p) => p.cliente_id === cliente.id);
-      const pendientes = pagosCliente
-        .filter((p) => p.estado === "pendiente")
-        .sort((a, b) => new Date(a.fecha_vencimiento).getTime() - new Date(b.fecha_vencimiento).getTime());
-      const proximoPago = pendientes[0] || null;
-      const diasRest = proximoPago ? diasHasta(proximoPago.fecha_vencimiento) : null;
-      const totalServicioCOP = pagosCliente.filter((p) => p.estado !== "cancelado").reduce((s, p) => s + calcularCOP(p), 0);
-      const pendienteCOP = pendientes.reduce((s, p) => s + calcularCOP(p), 0);
-      const pagadoCOP = pagosCliente.filter((p) => p.estado === "pagado").reduce((s, p) => s + calcularCOP(p), 0);
-      return {
-        cliente,
-        pagos: pagosCliente,
-        pendientes,
-        proximoPago,
-        diasRest,
-        vencido: diasRest !== null && diasRest < 0,
-        venceHoy: diasRest === 0,
-        totalServicioCOP,
-        pendienteCOP,
-        pagadoCOP,
-      };
-    })
-    .filter((r) => r.pendientes.length > 0) // Solo los que deben = cartera real por cobrar
-    .filter((r) => !buscandoEnCartera || coincidenciaContacto(consultaCartera, r.cliente) !== null)
-    .sort((a, b) => {
-      // Vencidos primero, luego por próxima fecha de pago (el más urgente arriba)
-      if (a.vencido !== b.vencido) return a.vencido ? -1 : 1;
-      return (a.diasRest ?? 9999) - (b.diasRest ?? 9999);
-    });
+  const { filas: clientesCartera, conteos: conteosCartera } = construirFilasCartera({
+    pagos: todosPagos,
+    todosClientes,
+    conversaciones,
+    clienteActual,
+    grupoFiltro: carteraGrupoFiltro,
+    buscando: buscandoEnCartera,
+    getGrupoCliente,
+    calcularCOP,
+    ahoraMs: nowTick,
+    coincidencia: (cliente) => coincidenciaContacto(consultaCartera, cliente) !== null,
+  });
 
   const totalCarteraCOP = clientesCartera.reduce((s, r) => s + r.pendienteCOP, 0);
   const totalVencidoCarteraCOP = clientesCartera.filter((r) => r.vencido).reduce((s, r) => s + r.pendienteCOP, 0);
@@ -4892,18 +4958,18 @@ export default function CRMApp() {
   // El flag atendido se mantiene aunque después salgan del pipeline.
   const totalAtendidos = clientesNoSpam.filter((c) => c.atendido).length;
   // "Convertidos" = de esos atendidos, cuántos pasaron a pago (estado de pago o con pago cobrado)
-  const clienteIdsPagados = new Set(todosPagos.filter((p) => p.estado === "pagado").map((p) => p.cliente_id));
+  const clienteIdsPagados = new Set(todosPagos.filter(esPagoPagado).map((p) => String(p.cliente_id)));
   const totalConvertidos = clientesNoSpam.filter((c) => c.atendido && (
     ["trabajo_proceso", "trabajo_completado"].includes(normalizarEstado(c.estado)) ||
-    clienteIdsPagados.has(c.id)
+    clienteIdsPagados.has(String(c.id))
   )).length;
   const efectividad = totalAtendidos > 0 ? ((totalConvertidos / totalAtendidos) * 100).toFixed(1) : "0";
 
   // Calculos de cartera con conversión a COP
-  const pagosDelMes = todosPagos.filter((p) => p.estado === "pagado" && p.fecha_pago && new Date(p.fecha_pago) >= inicioMes && carteraGrupoOk(clientePorId(p.cliente_id)));
+  const pagosDelMes = todosPagos.filter((p) => esPagoPagado(p) && p.fecha_pago && new Date(p.fecha_pago) >= inicioMes && carteraGrupoOk(clientePorId(p.cliente_id)));
 
   const totalCobradoMesCOP = pagosDelMes.reduce((sum, p) => sum + calcularCOP(p), 0);
-  const totalCobradoHistoricoCOP = todosPagos.filter((p) => p.estado === "pagado" && carteraGrupoOk(clientePorId(p.cliente_id))).reduce((sum, p) => sum + calcularCOP(p), 0);
+  const totalCobradoHistoricoCOP = todosPagos.filter((p) => esPagoPagado(p) && carteraGrupoOk(clientePorId(p.cliente_id))).reduce((sum, p) => sum + calcularCOP(p), 0);
   const totalPendienteCOP = totalCarteraCOP;
   const totalVencidoCOP = totalVencidoCarteraCOP;
 
@@ -5891,7 +5957,7 @@ export default function CRMApp() {
                       <div className="flex items-center justify-between">
                         <h4 className="text-[10px] font-bold text-gray-500 uppercase flex items-center gap-1.5"><Wallet className="w-3.5 h-3.5" /> Cobros</h4>
                         <span className="text-[10px] text-emerald-400 font-bold border border-emerald-900/50 bg-emerald-950/30 px-1.5 py-0.5 rounded">
-                          ${pagosCliente.reduce((acc, p) => acc + (p.estado === "pagado" ? calcularCOP(p) : 0), 0).toLocaleString()} COP / ${pagosCliente.filter((p) => p.estado !== "cancelado").reduce((acc, p) => acc + calcularCOP(p), 0).toLocaleString()} COP
+                          ${pagosCliente.reduce((acc, p) => acc + (esPagoPagado(p) ? calcularCOP(p) : 0), 0).toLocaleString()} COP / ${pagosCliente.filter((p) => !esPagoCancelado(p)).reduce((acc, p) => acc + calcularCOP(p), 0).toLocaleString()} COP
                         </span>
                       </div>
                       {pagosCliente.length > 0 && (
@@ -5899,22 +5965,23 @@ export default function CRMApp() {
                           {pagosCliente.map((pago) => {
                             const moneda = pago.moneda || "COP";
                             const cop = calcularCOP(pago);
-                            const esCancelado = pago.estado === "cancelado";
+                            const esPagado = esPagoPagado(pago);
+                            const esCancelado = esPagoCancelado(pago);
                             return (
-                              <div key={pago.id} className={`flex items-center justify-between p-2 rounded-lg border text-xs ${pago.estado === "pagado" ? "bg-emerald-950/20 border-emerald-900/40" : esCancelado ? "bg-gray-900/40 border-border opacity-60" : "bg-surface border-border"}`}>
+                              <div key={pago.id} className={`flex items-center justify-between p-2 rounded-lg border text-xs ${esPagado ? "bg-emerald-950/20 border-emerald-900/40" : esCancelado ? "bg-gray-900/40 border-border opacity-60" : "bg-surface border-border"}`}>
                                 {esCancelado ? (
                                   <span className="mr-2 flex-shrink-0 text-gray-600"><Ban className="w-4 h-4" /></span>
                                 ) : (
-                                  <button onClick={() => marcarPago(pago.id, pago.estado)} className="mr-2 flex-shrink-0">{pago.estado === "pagado" ? <CheckCircle2 className="w-4 h-4 text-emerald-500" /> : <Clock className="w-4 h-4 text-amber-500" />}</button>
+                                  <button onClick={() => marcarPago(pago.id, pago.estado)} className="mr-2 flex-shrink-0">{esPagado ? <CheckCircle2 className="w-4 h-4 text-emerald-500" /> : <Clock className="w-4 h-4 text-amber-500" />}</button>
                                 )}
                                 <div className="flex-1 min-w-0">
                                   <div className="flex items-center gap-1.5">
-                                    <span className={pago.estado === "pagado" || esCancelado ? "line-through text-gray-500" : "text-gray-200"}>{formatearMoneda(pago.monto, moneda)}</span>
+                                    <span className={esPagado || esCancelado ? "line-through text-gray-500" : "text-gray-200"}>{formatearMoneda(pago.monto, moneda)}</span>
                                     {moneda !== "COP" && <span className="text-[9px] text-emerald-400">→ ${Math.round(cop).toLocaleString()} COP</span>}
                                     <span className={`text-[8px] px-1 py-0.5 rounded font-bold ${moneda === "PYG" ? "bg-amber-900/30 text-amber-400" : moneda === "USD" ? "bg-green-900/30 text-green-400" : "bg-gray-800 text-gray-400"}`}>{moneda}</span>
                                     {esCancelado && <span className="text-[8px] px-1 py-0.5 rounded bg-gray-800 text-gray-500 font-bold">ABANDONADO</span>}
                                   </div>
-                                  <div className="text-[9px] text-gray-500 truncate">{pago.notas} • {pago.fecha_vencimiento} {pago.comision_porcentaje ? `• com ${pago.comision_porcentaje}%` : ""}</div>
+                                  <div className="text-[9px] text-gray-500 truncate">{pago.notas} • {pago.fecha_vencimiento || "Sin fecha"} {pago.comision_porcentaje ? `• com ${pago.comision_porcentaje}%` : ""}</div>
                                 </div>
                                 <button onClick={() => eliminarPago(pago.id)} className="text-gray-600 hover:text-red-400 ml-1"><Trash2 className="w-3.5 h-3.5" /></button>
                               </div>
@@ -6250,9 +6317,9 @@ export default function CRMApp() {
               <div className="flex items-center gap-2 flex-wrap">
                 {/* Selector de grupo para la cartera */}
                 <div className="flex bg-surface border border-border rounded-lg p-0.5">
-                  <button onClick={() => setCarteraGrupoFiltro("personal")} className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all flex items-center gap-1 ${carteraGrupoFiltro === "personal" ? "bg-blue-600 text-white" : "text-gray-400"}`}><User className="w-3 h-3" /> {personalLabel}</button>
-                  <button onClick={() => setCarteraGrupoFiltro("templo")} className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all flex items-center gap-1 ${carteraGrupoFiltro === "templo" ? "bg-purple-600 text-white" : "text-gray-400"}`}><Landmark className="w-3 h-3" /> {temploLabel}</button>
-                  <button onClick={() => setCarteraGrupoFiltro("todas")} className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all flex items-center gap-1 ${carteraGrupoFiltro === "todas" ? "bg-emerald-600 text-white" : "text-gray-400"}`}><Users className="w-3 h-3" /> Todas</button>
+                  <button onClick={() => setCarteraGrupoFiltro("todas")} className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all flex items-center gap-1 ${carteraGrupoFiltro === "todas" ? "bg-emerald-600 text-white" : "text-gray-400"}`}><Users className="w-3 h-3" /> Todas <span className="opacity-80">({conteosCartera.todas})</span></button>
+                  <button onClick={() => setCarteraGrupoFiltro("personal")} className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all flex items-center gap-1 ${carteraGrupoFiltro === "personal" ? "bg-blue-600 text-white" : "text-gray-400"}`}><User className="w-3 h-3" /> {personalLabel} <span className="opacity-80">({conteosCartera.personal})</span></button>
+                  <button onClick={() => setCarteraGrupoFiltro("templo")} className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all flex items-center gap-1 ${carteraGrupoFiltro === "templo" ? "bg-purple-600 text-white" : "text-gray-400"}`}><Landmark className="w-3 h-3" /> {temploLabel} <span className="opacity-80">({conteosCartera.templo})</span></button>
                 </div>
                 <button onClick={() => setShowDivisaConfig(!showDivisaConfig)} className="flex items-center gap-2 px-3 py-2 rounded-xl bg-surface border border-border text-xs font-medium hover:bg-surfaceHover">
                   <Coins className="w-4 h-4 text-amber-400" /> Config Divisas
@@ -6335,8 +6402,24 @@ export default function CRMApp() {
               ) : clientesCartera.length === 0 ? (
                 <div className="p-10 text-center">
                   <Wallet className="w-12 h-12 mx-auto text-gray-600 mb-3" />
-                  <p className="text-sm text-gray-400 font-medium">Cartera al día ✨</p>
-                  <p className="text-xs text-gray-500 mt-1">No hay pagos pendientes. Cuando agendes un cobro en la ficha de un cliente, aparecerá aquí.</p>
+                  {carteraGrupoFiltro !== "todas" && conteosCartera.todas > 0 ? (
+                    <>
+                      <p className="text-sm text-gray-400 font-medium">No hay cobros pendientes en este grupo</p>
+                      <p className="text-xs text-gray-500 mt-1">Hay {conteosCartera.todas} cliente(s) con cobros pendientes en la cartera general.</p>
+                      <button
+                        type="button"
+                        onClick={() => setCarteraGrupoFiltro("todas")}
+                        className="mt-3 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors"
+                      >
+                        Ver todas ({conteosCartera.todas})
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-sm text-gray-400 font-medium">Cartera al día ✨</p>
+                      <p className="text-xs text-gray-500 mt-1">No hay pagos pendientes. Cuando agendes un cobro en la ficha de un cliente, aparecerá aquí.</p>
+                    </>
+                  )}
                 </div>
               ) : (
                 <div className="divide-y divide-border/40">
@@ -6347,14 +6430,16 @@ export default function CRMApp() {
                     const pp = row.proximoPago;
                     const monedaPP = pp?.moneda || "COP";
                     const expandido = expandedCarteraCliente === cliente.id;
-                    const grupoFila = getGrupoCliente(cliente);
+                    const grupoFila = row.grupo;
                     // Conversación del cliente para saltar al chat y mostrar no leídos
-                    const convCliente = conversaciones.find((c) => c.cliente_id === cliente.id && !(c as any).archivada) || conversaciones.find((c) => c.cliente_id === cliente.id);
+                    const convCliente = conversaciones.find((c) => String(c.cliente_id) === String(cliente.id) && !(c as any).archivada) || conversaciones.find((c) => String(c.cliente_id) === String(cliente.id));
                     const noLeidosCliente = convCliente?.no_leidos || 0;
                     const estadoPill = row.vencido
                       ? { txt: `⚠️ Vencido hace ${Math.abs(row.diasRest!)}d`, cls: "bg-red-950/60 text-red-300 border-red-800" }
                       : row.venceHoy
                       ? { txt: "🔔 Vence HOY", cls: "bg-amber-950/60 text-amber-300 border-amber-800" }
+                      : row.diasRest === null
+                      ? { txt: "📅 Sin fecha", cls: "bg-surfaceHover text-gray-300 border-border" }
                       : { txt: row.diasRest === 1 ? "⏳ Vence mañana" : `📅 En ${row.diasRest} días`, cls: "bg-surfaceHover text-gray-300 border-border" };
                     return (
                       <div key={cliente.id} className={`transition-colors ${row.vencido ? "bg-red-950/15" : ""}`}>
@@ -6380,8 +6465,8 @@ export default function CRMApp() {
                                 <h3 className={`text-sm font-bold truncate ${row.vencido ? "text-red-200" : "text-gray-100"}`}>{nombre}</h3>
                                 {noLeidosCliente > 0 && <span className="bg-red-600 text-white text-[9px] min-w-[18px] h-[18px] px-1 rounded-full flex items-center justify-center font-bold">{noLeidosCliente > 99 ? "99+" : noLeidosCliente}</span>}
                                 <span className={`text-[9px] px-1.5 py-0.5 rounded-full border font-semibold ${estadoPill.cls}`}>{estadoPill.txt}</span>
-                                {/* El buscador mira los dos grupos: se indica de cuál es cada resultado. */}
-                                {buscandoEnCartera && (
+                                {/* En búsqueda o vista general con ambos grupos, indicar a qué grupo pertenece cada fila. */}
+                                {(buscandoEnCartera || (carteraGrupoFiltro === "todas" && conteosCartera.personal > 0 && conteosCartera.templo > 0)) && (
                                   <span className={`text-[9px] px-1.5 py-0.5 rounded-full border font-semibold ${grupoFila === "templo" ? "bg-purple-950/40 text-purple-300 border-purple-900/50" : "bg-blue-950/40 text-blue-300 border-blue-900/50"}`}>
                                     📍 {grupoFila === "templo" ? temploLabel : personalLabel}
                                   </span>
@@ -6401,7 +6486,7 @@ export default function CRMApp() {
                               {pp ? (
                                 <>
                                   <p className={`text-xs font-bold ${row.vencido ? "text-red-300" : "text-amber-300"}`}>
-                                    {new Date(pp.fecha_vencimiento + "T00:00:00").toLocaleDateString("es-CO", { day: "2-digit", month: "short" })}
+                                    {formatearFechaPago(pp.fecha_vencimiento)}
                                   </p>
                                   <p className={`text-sm font-extrabold ${row.vencido ? "text-red-200" : "text-gray-100"}`}>{formatearMoneda(Number(pp.monto), monedaPP)}</p>
                                   <p className="text-[9px] text-emerald-400">≈ ${Math.round(calcularCOP(pp)).toLocaleString("es-CO")} COP</p>
@@ -6417,7 +6502,7 @@ export default function CRMApp() {
                                 title="Registrar abono / pago"
                               ><Coins className="w-4 h-4" /></button>
                               <button
-                                onClick={(e) => { e.stopPropagation(); if (pp) { setReprogramarModal({ pago: pp, nombre }); setNuevaFechaPago(pp.fecha_vencimiento || ""); } }}
+                                onClick={(e) => { e.stopPropagation(); if (pp) { setReprogramarModal({ pago: pp, nombre }); setNuevaFechaPago(normalizarFechaISO(pp.fecha_vencimiento) || ""); } }}
                                 disabled={!pp}
                                 className="p-2 rounded-lg bg-surfaceHover border border-border text-amber-300 hover:bg-amber-950/40 hover:border-amber-800/60 transition-colors disabled:opacity-40"
                                 title="Reprogramar próximo pago"
@@ -6448,18 +6533,19 @@ export default function CRMApp() {
                               <div className="space-y-1.5">
                                 {row.pagos
                                   .slice()
-                                  .sort((a: any, b: any) => new Date(a.fecha_vencimiento).getTime() - new Date(b.fecha_vencimiento).getTime())
+                                  .sort((a: any, b: any) => fechaVencimientoMs(a.fecha_vencimiento) - fechaVencimientoMs(b.fecha_vencimiento))
                                   .map((pago: any) => {
                                     const moneda = pago.moneda || "COP";
-                                    const esPagado = pago.estado === "pagado";
-                                    const esCancelado = pago.estado === "cancelado";
-                                    const pagoVencido = !esPagado && !esCancelado && diasHasta(pago.fecha_vencimiento) < 0;
+                                    const esPagado = esPagoPagado(pago);
+                                    const esCancelado = esPagoCancelado(pago);
+                                    const diasPago = diasHastaFecha(pago.fecha_vencimiento, nowTick);
+                                    const pagoVencido = !esPagado && !esCancelado && diasPago !== null && diasPago < 0;
                                     return (
                                       <div key={pago.id} className={`flex items-center gap-2 p-2 rounded-lg border text-xs ${esPagado ? "bg-emerald-950/20 border-emerald-900/40 opacity-70" : esCancelado ? "bg-gray-900/40 border-border opacity-50" : pagoVencido ? "bg-red-950/20 border-red-900/50" : "bg-surface border-border"}`}>
                                         <div className="flex-1 min-w-0">
                                           <div className="flex items-center gap-1.5 flex-wrap">
                                             <span className={`text-[10px] font-bold ${esPagado ? "text-emerald-400" : esCancelado ? "text-gray-500" : pagoVencido ? "text-red-300" : "text-amber-300"}`}>
-                                              {new Date(pago.fecha_vencimiento + "T00:00:00").toLocaleDateString("es-CO", { day: "2-digit", month: "short", year: "numeric" })}
+                                              {formatearFechaPago(pago.fecha_vencimiento, true)}
                                             </span>
                                             <span className={esPagado ? "line-through text-gray-500" : esCancelado ? "line-through text-gray-600" : "text-gray-200"}>{formatearMoneda(Number(pago.monto), moneda)}</span>
                                             {moneda !== "COP" && <span className="text-[9px] text-emerald-400">→ ${Math.round(calcularCOP(pago)).toLocaleString("es-CO")} COP</span>}
@@ -6474,7 +6560,7 @@ export default function CRMApp() {
                                             <button onClick={() => marcarPago(pago.id, pago.estado)} className="p-1.5 rounded-md text-emerald-400 hover:bg-emerald-900/40 transition-colors" title="Marcar como pagado"><CheckCircle2 className="w-4 h-4" /></button>
                                           )}
                                           {!esPagado && !esCancelado && (
-                                            <button onClick={() => { setReprogramarModal({ pago, nombre }); setNuevaFechaPago(pago.fecha_vencimiento || ""); }} className="p-1.5 rounded-md text-amber-300 hover:bg-amber-950/40 transition-colors" title="Reprogramar fecha"><Calendar className="w-4 h-4" /></button>
+                                            <button onClick={() => { setReprogramarModal({ pago, nombre }); setNuevaFechaPago(normalizarFechaISO(pago.fecha_vencimiento) || ""); }} className="p-1.5 rounded-md text-amber-300 hover:bg-amber-950/40 transition-colors" title="Reprogramar fecha"><Calendar className="w-4 h-4" /></button>
                                           )}
                                           <button onClick={() => { if (confirm(`¿Eliminar este pago de ${formatearMoneda(Number(pago.monto), moneda)}?`)) eliminarPago(pago.id); }} className="p-1.5 rounded-md text-red-400 hover:bg-red-950/40 transition-colors" title="Eliminar pago"><Trash2 className="w-4 h-4" /></button>
                                         </div>
@@ -6514,7 +6600,7 @@ export default function CRMApp() {
                 <div className="p-4 md:p-5 bg-surface border border-border rounded-2xl">
                   <p className="text-xl md:text-2xl font-extrabold text-green-400">${Math.round(totalCobradoHistoricoCOP).toLocaleString("es-CO")}</p>
                   <p className="text-[11px] text-gray-400 mt-1">Total histórico en COP</p>
-                  <p className="text-[9px] text-gray-500 mt-1">Suma de {todosPagos.filter(p => p.estado === "pagado" && carteraGrupoOk(clientePorId(p.cliente_id))).length} pagos</p>
+                  <p className="text-[9px] text-gray-500 mt-1">Suma de {todosPagos.filter(p => esPagoPagado(p) && carteraGrupoOk(clientePorId(p.cliente_id))).length} pagos</p>
                 </div>
                 <div className="p-4 md:p-5 bg-surface border border-border rounded-2xl">
                   <p className="text-xl md:text-2xl font-extrabold text-amber-400">${Math.round(totalPendienteCOP).toLocaleString("es-CO")}</p>
@@ -6571,7 +6657,7 @@ export default function CRMApp() {
                     {abonoModalCliente.proximoPago ? (
                       <>
                         <p className="text-amber-300 mt-1">Próximo pago: {formatearMoneda(Number(abonoModalCliente.proximoPago.monto), abonoModalCliente.proximoPago.moneda || "COP")} <span className="text-gray-500">• vence {abonoModalCliente.proximoPago.fecha_vencimiento}</span></p>
-                        <p className="text-emerald-400">Pendiente total: ${Math.round(todosPagos.filter((p) => p.cliente_id === abonoModalCliente.cliente.id && p.estado === "pendiente").reduce((s, p) => s + calcularCOP(p), 0)).toLocaleString("es-CO")} COP</p>
+                        <p className="text-emerald-400">Pendiente total: ${Math.round(todosPagos.filter((p) => String(p.cliente_id) === String(abonoModalCliente.cliente.id) && esPagoPendiente(p)).reduce((s, p) => s + calcularCOP(p), 0)).toLocaleString("es-CO")} COP</p>
                       </>
                     ) : <p className="text-gray-500">Sin pagos pendientes</p>}
                   </div>

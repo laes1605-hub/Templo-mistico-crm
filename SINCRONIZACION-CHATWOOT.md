@@ -5,6 +5,63 @@ sí llegaban al chat de Chatwoot, pero nunca cargaban en el dashboard del CRM.
 
 ---
 
+## 🕳 2026-12-04: «si dejo de abrir la app ~2 días, ya no se actualiza nada»
+
+**Diagnóstico (verificado en el código):** la arquitectura tenía 3 agujeros
+que se combinaban justo en ese escenario, más un requisito que faltaba:
+
+1. **Chatwoot IGNORA `per_page` en el historial de mensajes** (su
+   `MessageFinder` devuelve como máximo los **últimos 20** sin cursor). El
+   código pedía `per_page=40/100` y creía traer 40/100: tras 2 días cerrada,
+   en chats con movimiento sólo se recuperaban 20 mensajes y **el resto se
+   perdía para siempre**. Ahora se usa el cursor **`after=<último id
+   guardado>`** (hasta 100 por página, ascendente) y se pagina hasta alcanzar;
+   en modo reparación (`completa`) además se retrocede con `before`.
+2. **La pasada de puesta al día podía morir con un 504 de Vercel.** Tras días
+   cerrada hay decenas de chats con novedades; procesarlos todos podía pasar
+   el límite de 60 s de la función → respuesta 504 → el dashboard no
+   refrescaba nada y la siguiente pasada repetía el mismo trabajo enorme.
+   Ahora la pasada tiene un **presupuesto de 45 s**: corta limpiamente,
+   devuelve JSON válido con lo hecho y un campo **`pendientes`**, y el
+   dashboard **encadena otra pasada a los 1,5 s** hasta ponerse al día.
+3. **Android no siempre avisa al volver.** Sólo se escuchaba
+   `visibilitychange`; tras un sueño largo el WebView puede no dispararlo y
+   el websocket de Supabase quedar cerrado sin reconectar. Ahora también se
+   escuchan **`resume` (Capacitor), `focus` y `online`**, con debounce, y si
+   el realtime está cerrado se reconecta en el acto.
+4. **Con la app cerrada no había quien sondeara.** El dashboard sólo sondea
+   mientras está abierto; si el webhook directo de Chatwoot no está puesto
+   (o n8n está caído), nadie escribía en Supabase hasta reabrir la app.
+
+### Qué se agregó para que esté SIEMPRE al día (app abierta o cerrada)
+
+| Capa | Qué hace | Latencia |
+|---|---|---|
+| **Webhook directo** (Chatwoot → `/api/chatwoot/webhook`) | El camino principal: cada mensaje se guarda al instante | <1 s |
+| **`sync-cron` en el VPS** (`servidor/docker-compose.yml`) | Sondeo delta cada 30 s + pasada normal cada 10 min, 24/7 | ≤30 s |
+| **Cron de Vercel** (`vercel.json`, 1×/día, plan gratis) | Reparación profunda de las 30 conversaciones más recientes | red de seguridad |
+| **Sondeos de la app** (al abrir, 12 s bandeja, 6 s chat abierto) | Refrescan lo que se ve + encadenan pasadas si hay `pendientes` | 2–12 s |
+
+### Pasos para activarlo (una sola vez)
+
+1. **Merge a `main`** → Vercel despliega (el cron diario se registra solo).
+2. **En el VPS** (`ssh` → `cd /opt/templo`): actualizar el repo y
+   `docker compose up -d sync-cron`. Verificar: `docker compose logs -f sync-cron`.
+3. **Webhook en Chatwoot** (si aún no está): Ajustes → Integraciones →
+   Webhooks → `https://templo-mistico-crm.vercel.app/api/chatwoot/webhook`
+   con `message_created` (+ `message_updated` y `conversation_created`).
+4. Si el WhatsApp Personal deja de recibir: casi siempre es el **QR de
+   Evolution caducado** → reconectar en `/manager` (ver tabla de más abajo).
+   El botón **🔄 Chatwoot** del CRM dice exactamente qué eslabón falló.
+
+**Prueba local:** `node scripts/prueba-sincronizacion-rapida.mjs` — ahora el
+mock imita el `MessageFinder` real (20 sin cursor / 100 con `after`) e incluye
+pruebas de backfill de 120 mensajes acumulados y del presupuesto de tiempo
+(34 comprobaciones). `esbuild` quedó como devDependency para que la prueba
+corra de verdad (antes se saltaba en silencio si no estaba instalado).
+
+---
+
 ## 🚨 2026-11-10: «no se actualizan los chats del WhatsApp Personal»
 
 **Primer paso (10 segundos, sin salir del CRM):** pulsa el botón **🔄 Chatwoot**

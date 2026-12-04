@@ -390,14 +390,15 @@ export default function CRMApp() {
   // Cuotas: fecha de CADA cuota (índice 0 = primera, sigue a fechaInicial).
   // Por defecto una por mes desde la primera; cada una se puede editar.
   const [fechasCuotas, setFechasCuotas] = useState<string[]>([]);
-  const [metodoPago, setMetodoPago] = useState("Nequi");
+  // Valores por defecto del cobro: PYG por Transferencia (tasa 0.52).
+  const [metodoPago, setMetodoPago] = useState("Transferencia");
   const [notaPago, setNotaPago] = useState("");
-  const [monedaPago, setMonedaPago] = useState<"COP" | "PYG" | "USD" | "EUR" | "BRL" | "MXN">("COP");
+  const [monedaPago, setMonedaPago] = useState<"COP" | "PYG" | "USD" | "EUR" | "BRL" | "MXN">("PYG");
   const [comisionPago, setComisionPago] = useState("7");
-  const [tasaCambioPago, setTasaCambioPago] = useState("1");
+  const [tasaCambioPago, setTasaCambioPago] = useState("0.52");
 
   // CONFIG GLOBAL DIVISAS
-  const [tasaPYG, setTasaPYG] = useState(0.55);
+  const [tasaPYG, setTasaPYG] = useState(0.52);
   const [tasaUSD, setTasaUSD] = useState(4100);
   const [tasaEUR, setTasaEUR] = useState(4500);
   const [tasaBRL, setTasaBRL] = useState(800);
@@ -1599,6 +1600,11 @@ export default function CRMApp() {
   const sincronizandoRapidoRef = useRef(false);  // delta de bandeja (5 s)
   const sincronizandoChatRef = useRef(false);    // chat abierto (2.5 s), lock propio
   const ultimoRefrescoAdelantoRef = useRef(0);   // cooldown del refresco por "Chatwoot va adelantado"
+  // Backlog tras días con la app cerrada: si una pasada reporta `pendientes`
+  // (no alcanzó a procesar todo por el presupuesto de tiempo de Vercel o el
+  // tope del modo rápido), se encadena otra enseguida hasta ponerse al día.
+  const continuacionesSyncRef = useRef(0);
+  const continuacionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   /**
    * TODAS las conversaciones de Chatwoot que pertenecen a este chat del CRM.
@@ -1696,6 +1702,24 @@ export default function CRMApp() {
             });
           }
         }
+      }
+      // ¿Quedaron conversaciones con novedades sin procesar? (pasada cortada
+      // por el presupuesto de tiempo o por el tope de 8 del modo rápido).
+      // Encadenar otra pasada completa en ~1,5 s en vez de esperar 10 min:
+      // es lo que pone la app al día tras varios días cerrada. Tope de 40
+      // continuaciones seguidas para no iterar en vano si algo va mal.
+      if (Number(data?.pendientes) > 0) {
+        continuacionesSyncRef.current += 1;
+        if (continuacionesSyncRef.current <= 40 && !continuacionTimerRef.current) {
+          continuacionTimerRef.current = setTimeout(() => {
+            continuacionTimerRef.current = null;
+            if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+            if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+            void sincronizarConChatwoot({ silencioso: true });
+          }, 1500);
+        }
+      } else {
+        continuacionesSyncRef.current = 0;
       }
     } catch (e) {
       console.warn("Sincronización con Chatwoot falló (se reintentará):", e);
@@ -1825,22 +1849,56 @@ export default function CRMApp() {
     const t3 = setInterval(() => {
       if (visible() && enLinea()) void sincronizarConChatwoot({ silencioso: true });
     }, 600_000);
-    const onVis = () => {
+    // Volver a la app tras horas/días en segundo plano: Android no siempre
+    // dispara visibilitychange al reanudar (WebView congelado o proceso
+    // recreado). Capacitor dispara "resume"; "focus" y "online" cubren los
+    // demás casos (volver de otra app, recuperar wifi/datos). Todo pasa por
+    // el mismo handler con debounce para no triplicar la pasada de puesta
+    // al día. Además, si el websocket de Supabase quedó cerrado tras el
+    // sueño largo, se reconecta en el acto (si no, sólo lo haría el
+    // heartbeat al cabo de un rato y los mensajes no llegarían en vivo).
+    let ultimoRegreso = 0;
+    const alVolver = () => {
       if (!visible()) return;
-      ultimaActividad = Date.now();
+      const ahora = Date.now();
+      if (ahora - ultimoRegreso < 2000) return;
+      ultimoRegreso = ahora;
+      ultimaActividad = ahora;
+      try {
+        const rt: any = (supabase as any).realtime;
+        if (
+          rt &&
+          typeof rt.connectionState === "function" &&
+          rt.connectionState() === "closed" &&
+          typeof rt.connect === "function"
+        ) {
+          rt.connect();
+        }
+      } catch {
+        /* el realtime es opcional: los sondeos cubren igual */
+      }
       ticBandeja();
       ticChatAbierto();
       void sincronizarConChatwoot({ silencioso: true });
     };
-    document.addEventListener("visibilitychange", onVis);
+    document.addEventListener("visibilitychange", alVolver);
+    document.addEventListener("resume", alVolver);
+    window.addEventListener("resume", alVolver);
+    window.addEventListener("focus", alVolver);
+    window.addEventListener("online", alVolver);
     return () => {
       clearInterval(t1);
       clearInterval(t2);
       clearInterval(t3);
+      if (continuacionTimerRef.current) clearTimeout(continuacionTimerRef.current);
       window.removeEventListener("mousemove", registrarActividad);
       window.removeEventListener("keydown", registrarActividad);
       window.removeEventListener("touchstart", registrarActividad);
-      document.removeEventListener("visibilitychange", onVis);
+      document.removeEventListener("visibilitychange", alVolver);
+      document.removeEventListener("resume", alVolver);
+      window.removeEventListener("resume", alVolver);
+      window.removeEventListener("focus", alVolver);
+      window.removeEventListener("online", alVolver);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -6205,9 +6263,9 @@ export default function CRMApp() {
             {showDivisaConfig && (
               <div className="bg-surface border border-amber-900/30 rounded-2xl p-5 space-y-4">
                 <h3 className="text-sm font-bold text-amber-300 flex items-center gap-2"><Globe className="w-4 h-4" /> Configuración de Tasas y Comisión</h3>
-                <p className="text-[11px] text-gray-400">Ajusta cuánto vale cada moneda en COP. Ej: si 1 PYG = 0.55 COP, pon 0.55. La comisión se descuenta antes de convertir.</p>
+                <p className="text-[11px] text-gray-400">Ajusta cuánto vale cada moneda en COP. Ej: si 1 PYG = 0.52 COP, pon 0.52. La comisión se descuenta antes de convertir.</p>
                 <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                  <div><label className="text-[10px] text-gray-500 uppercase font-bold">PYG → COP</label><input type="number" step="0.01" value={tasaPYG} onChange={e => setTasaPYG(parseFloat(e.target.value) || 0)} className="w-full mt-1 bg-background border border-border rounded-lg px-3 py-2 text-xs" /><p className="text-[9px] text-gray-600 mt-1">Ej: 200.000 PYG × 0.55 = 110.000 COP</p></div>
+                  <div><label className="text-[10px] text-gray-500 uppercase font-bold">PYG → COP</label><input type="number" step="0.01" value={tasaPYG} onChange={e => setTasaPYG(parseFloat(e.target.value) || 0)} className="w-full mt-1 bg-background border border-border rounded-lg px-3 py-2 text-xs" /><p className="text-[9px] text-gray-600 mt-1">Ej: 200.000 PYG × 0.52 = 104.000 COP</p></div>
                   <div><label className="text-[10px] text-gray-500 uppercase font-bold">USD → COP</label><input type="number" step="1" value={tasaUSD} onChange={e => setTasaUSD(parseFloat(e.target.value) || 0)} className="w-full mt-1 bg-background border border-border rounded-lg px-3 py-2 text-xs" /></div>
                   <div><label className="text-[10px] text-gray-500 uppercase font-bold">EUR → COP</label><input type="number" step="1" value={tasaEUR} onChange={e => setTasaEUR(parseFloat(e.target.value) || 0)} className="w-full mt-1 bg-background border border-border rounded-lg px-3 py-2 text-xs" /></div>
                   <div><label className="text-[10px] text-gray-500 uppercase font-bold">BRL → COP</label><input type="number" step="1" value={tasaBRL} onChange={e => setTasaBRL(parseFloat(e.target.value) || 0)} className="w-full mt-1 bg-background border border-border rounded-lg px-3 py-2 text-xs" /></div>

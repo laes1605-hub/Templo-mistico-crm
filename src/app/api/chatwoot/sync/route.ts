@@ -36,12 +36,19 @@ async function manejar(req: Request) {
   const maxBruto = Number(url.searchParams.get("max") || "");
   const maxConversaciones =
     Number.isFinite(maxBruto) && maxBruto >= 10 && maxBruto <= 100 ? Math.floor(maxBruto) : undefined;
+  // Presupuesto de tiempo en segundos (5–55). Por defecto 45 s: la pasada
+  // corta limpiamente y devuelve `pendientes` en vez de morir con un 504
+  // cuando hay mucho acumulado (app cerrada varios días).
+  const presBruto = Number(url.searchParams.get("presupuesto") || "");
+  const presupuestoMs =
+    Number.isFinite(presBruto) && presBruto >= 5 && presBruto <= 55 ? Math.floor(presBruto * 1000) : undefined;
 
   const resultado = await sincronizarTodo({
     completa,
     rapido,
     chatwootConversationId: conversacionId || undefined,
     maxConversaciones,
+    presupuestoMs,
   });
 
   return NextResponse.json(resultado, { status: resultado.ok || resultado.mensajes_nuevos > 0 ? 200 : 500 });

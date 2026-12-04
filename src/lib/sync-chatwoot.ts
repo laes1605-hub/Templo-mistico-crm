@@ -259,6 +259,14 @@ export type ResultadoSync = {
    * aunque Supabase esté perfectamente al día.
    */
   actividad_maxima_ms: number;
+  /**
+   * Conversaciones CON novedades que esta pasada no alcanzó a procesar:
+   * por el tope de 8 del modo rápido o por el presupuesto de tiempo (para
+   * responder antes de que Vercel corte la función con un 504). Tras días
+   * con la app cerrada hay muchas novedades acumuladas: el dashboard ve
+   * este número y encadena otra pasada enseguida hasta ponerse al día.
+   */
+  pendientes: number;
 };
 
 function nuevoResultado(): ResultadoSync {
@@ -273,6 +281,7 @@ function nuevoResultado(): ResultadoSync {
     errores: [],
     tardo_ms: 0,
     actividad_maxima_ms: 0,
+    pendientes: 0,
   };
 }
 
@@ -965,6 +974,14 @@ export type OpcionesSync = {
    *   · sólo se repara lo que cambió (máx. 8 conversaciones por pasada).
    */
   rapido?: boolean;
+  /**
+   * Presupuesto de tiempo de la pasada en ms (por defecto 45 000). La
+   * función de Vercel corta a los 60 s: si hay mucho acumulado (la app
+   * estuvo días cerrada), mejor cortar limpiamente a los 45 s, devolver
+   * JSON válido con `pendientes` y que el cliente encadene otra pasada,
+   * en vez de morir con un 504 que no refresca nada en el dashboard.
+   */
+  presupuestoMs?: number;
 };
 
 type TocadoNoLeidos = {
@@ -973,6 +990,99 @@ type TocadoNoLeidos = {
   ultimo_leido_en: string | null;
   entrantes: string[];
 };
+
+/**
+ * Trae los mensajes de una conversación de Chatwoot recuperando TODO lo que
+ * falte, aunque la app haya estado días cerrada.
+ *
+ * IMPORTANTE (verificado en el código de Chatwoot, MessageFinder): este
+ * endpoint IGNORA `per_page`. Sin cursor devuelve sólo los ÚLTIMOS 20
+ * mensajes; `?after=<id>` devuelve hasta 100 con id mayor que el cursor
+ * (ascendente) y `?before=<id>` los 20 anteriores al cursor. El código
+ * anterior pedía per_page=40/100 y recibaba 20: tras 2 días sin abrir la
+ * app, los mensajes más allá de esos 20 NO se recuperaban nunca.
+ *
+ * Ahora se usa el id del último mensaje guardado en el CRM como cursor
+ * `after` y se pagina de 100 en 100 hasta alcanzar (máx. 6 páginas por
+ * pasada; si quedan más, la siguiente pasada sigue desde el nuevo cursor).
+ * En modo `completa` además se retrocede con `before` para reparar historial.
+ */
+async function traerMensajesCw(
+  convCwId: string | number,
+  convSupabaseId: string | null,
+  opts: { completa?: boolean; deadline?: number } = {}
+): Promise<{ mensajes: any[]; ok: boolean; status: number; texto: string }> {
+  const deadline = opts.deadline ?? Date.now() + 30_000;
+  const base = `/conversations/${convCwId}/messages`;
+
+  // Último id de Chatwoot guardado en esta conversación del CRM (los ids son
+  // crecientes). Se miran las 5 filas más recientes por fecha: si la última
+  // no tiene id (enviada desde el CRM y aún sin vincular), una anterior sirve
+  // de cursor; la deduplicación por id exacto descarta cualquier repetido.
+  let cursor: number | null = null;
+  if (convSupabaseId) {
+    const r = await sbFetch(
+      `/mensajes?conversacion_id=eq.${encodeURIComponent(convSupabaseId)}&select=chatwoot_message_id&order=creado_en.desc&limit=5`
+    );
+    if (r.ok && Array.isArray(r.json)) {
+      for (const row of r.json) {
+        const n = Number(row?.chatwoot_message_id);
+        if (Number.isFinite(n) && n > 0 && (cursor === null || n > cursor)) cursor = n;
+      }
+    }
+  }
+
+  let mensajes: any[] = [];
+  let primera: SbResp;
+  if (cursor !== null) {
+    // Páginas de 100 mensajes nuevos (id > cursor) hasta alcanzar.
+    let ultimo = cursor;
+    primera = await cwGet(`${base}?after=${ultimo}`, 15000);
+    if (primera.ok) {
+      for (let pagina = 0; pagina < 6; pagina += 1) {
+        const r = pagina === 0 ? primera : await cwGet(`${base}?after=${ultimo}`, 15000);
+        if (!r.ok) break;
+        const lote = extraerMensajesCw(r.json);
+        if (lote.length === 0) break;
+        mensajes.push(...lote);
+        const maxId = lote.reduce((m: number, x: any) => Math.max(m, Number(x?.id) || 0), 0);
+        // Chatwoot entrega como máximo 100 por página con `after`.
+        if (maxId <= ultimo || lote.length < 100) break;
+        ultimo = maxId;
+        if (Date.now() >= deadline) break;
+      }
+      // Sin mensajes nuevos por cursor: traer la última página igualmente
+      // para reparar el resumen (ultimo_mensaje / ultimo_mensaje_en).
+      if (mensajes.length === 0) {
+        const ult = await cwGet(base, 15000);
+        if (ult.ok) mensajes = extraerMensajesCw(ult.json);
+      }
+    }
+  } else {
+    // Conversación nueva para el CRM (o sin ids vinculados): últimos 20.
+    primera = await cwGet(base, 15000);
+    mensajes = extraerMensajesCw(primera.json);
+  }
+
+  // Reparación profunda: retroceder en el historial (páginas de 20 con
+  // `before`) para rellenar huecos antiguos. Acotado por páginas y tiempo.
+  if (opts.completa && primera.ok && mensajes.length > 0) {
+    let minimo = mensajes.reduce((m: number, x: any) => Math.min(m, Number(x?.id) || Infinity), Infinity);
+    for (let pagina = 0; pagina < 5 && Number.isFinite(minimo) && Date.now() < deadline; pagina += 1) {
+      const r = await cwGet(`${base}?before=${minimo}`, 15000);
+      if (!r.ok) break;
+      const lote = extraerMensajesCw(r.json);
+      if (lote.length === 0) break;
+      const nuevoMin = lote.reduce((m: number, x: any) => Math.min(m, Number(x?.id) || Infinity), Infinity);
+      if (nuevoMin >= minimo) break; // el cursor no avanzó: no iterar en vano
+      mensajes = [...lote, ...mensajes];
+      minimo = nuevoMin;
+      if (lote.length < 20) break;
+    }
+  }
+
+  return { mensajes, ok: primera.ok, status: primera.status, texto: primera.texto };
+}
 
 /**
  * Repara una conversación concreta de Chatwoot en Supabase: cliente (si
@@ -989,6 +1099,10 @@ async function sincronizarConversacionCw(
     perPageMensajes: number;
     /** Modo reparación: refresca nombre/foto/attrs del cliente aunque exista. */
     refrescarCliente?: boolean;
+    /** Modo reparación profunda: también retrocede en el historial. */
+    completa?: boolean;
+    /** Momento (ms epoch) en el que hay que dejar de traer páginas. */
+    deadline?: number;
   }
 ): Promise<{ ok: boolean; nuevos: number; actualizados: number; errores: number }> {
   const antesNuevos = res.mensajes_nuevos;
@@ -1015,11 +1129,13 @@ async function sincronizarConversacionCw(
     if (!clienteId) return { ok: false, nuevos: 0, actualizados: 0, errores: res.errores.length - antesErrores };
   }
 
-  const mensajesResp = await cwGet(
-    `/conversations/${convCw.id}/messages?per_page=${opts.perPageMensajes}`,
-    15000
-  );
-  let mensajesCw: any[] = extraerMensajesCw(mensajesResp.json);
+  // Cursor `after` + paginación: recupera TODO lo acumulado desde el último
+  // mensaje guardado (Chatwoot ignora per_page y sin cursor sólo da 20).
+  const mensajesResp = await traerMensajesCw(convCw.id, existente?.id ?? null, {
+    completa: opts.completa,
+    deadline: opts.deadline,
+  });
+  let mensajesCw: any[] = mensajesResp.mensajes;
   if (mensajesCw.length === 0 && Array.isArray(convCw?.messages)) {
     mensajesCw = convCw.messages;
   }
@@ -1132,6 +1248,11 @@ export async function sincronizarTodo(opciones: OpcionesSync = {}): Promise<Resu
   const res = nuevoResultado();
   const inicio = Date.now();
   const maxConversaciones = opciones.maxConversaciones || 100;
+  // Presupuesto: responder SIEMPRE antes del corte de Vercel (60 s). Tras
+  // días con la app cerrada hay mucho acumulado; una pasada que muere con
+  // 504 no refresca el dashboard y se repite idéntica. Mejor cortar a
+  // tiempo, reportar `pendientes` y que el cliente encadene otra pasada.
+  const deadline = inicio + (opciones.presupuestoMs ?? 45_000);
   const tocadas: TocadoNoLeidos[] = [];
 
   try {
@@ -1149,7 +1270,11 @@ export async function sincronizarTodo(opciones: OpcionesSync = {}): Promise<Resu
         .map((s) => s.trim())
         .filter(Boolean)
         .slice(0, 4);
-      for (const idUnico of idsPedidos) {
+      for (const [indice, idUnico] of idsPedidos.entries()) {
+        if (Date.now() >= deadline) {
+          res.pendientes += idsPedidos.length - indice;
+          break;
+        }
         const detalle = await cwGet(`/conversations/${idUnico}`, 15000);
         if (detalle.ok && detalle.json) {
           res.conversaciones_recorridas += 1;
@@ -1163,6 +1288,8 @@ export async function sincronizarTodo(opciones: OpcionesSync = {}): Promise<Resu
             existente,
             ventanaDedupe: !opciones.completa,
             perPageMensajes: opciones.completa ? 100 : 40,
+            completa: opciones.completa,
+            deadline,
           });
           if (!opciones.completa && hec.ok && hec.nuevos === 0 && hec.actualizados === 0) {
             marcarSinNovedades(detalle.json, hec.errores === 0);
@@ -1207,7 +1334,7 @@ export async function sincronizarTodo(opciones: OpcionesSync = {}): Promise<Resu
       // ¿Había más páginas? Se traen también con status=all.
       const lote1 = extraerConversacionesCw(listaTodoOk.json).length;
       if (lote1 >= perPage) {
-        for (let pagina = 2; pagina <= maxPaginas; pagina += 1) {
+        for (let pagina = 2; pagina <= maxPaginas && Date.now() < deadline; pagina += 1) {
           const listado = await cwGet(
             `/conversations?status=all&assignee_type=all&per_page=${perPage}&page=${pagina}`,
             15000
@@ -1273,18 +1400,32 @@ export async function sincronizarTodo(opciones: OpcionesSync = {}): Promise<Resu
       res.actividad_maxima_ms = Math.max(res.actividad_maxima_ms, actividadCwMs(convCw));
       const existente = mapaSb.get(String(convCw.id)) || null;
       if (!opciones.completa && (sinNovedades(convCw, existente) || sePuedeOmitir(convCw))) continue;
-      aProcesar.push({ convCw, existente });
       // En modo rápido, poco y a menudo: máx. 8 chats por pasada (los más
-      // recientes van primero; el resto se cubre en el siguiente tic).
-      if (opciones.rapido && aProcesar.length >= 8) break;
+      // recientes van primero). El resto se CUENTA como pendiente para que
+      // el dashboard encadene otra pasada enseguida en vez de esperar al
+      // siguiente tic: así se pone al día tras días con la app cerrada.
+      if (opciones.rapido && aProcesar.length >= 8) {
+        res.pendientes += 1;
+        continue;
+      }
+      aProcesar.push({ convCw, existente });
     }
 
-    for (const { convCw, existente } of aProcesar) {
+    for (const [indice, { convCw, existente }] of aProcesar.entries()) {
+      // Presupuesto de tiempo agotado: devolver JSON válido con lo hecho y
+      // lo que falta (el cliente encadena otra pasada; los chats ya
+      // procesados quedan marcados y la siguiente continúa donde quedó).
+      if (Date.now() >= deadline) {
+        res.pendientes += aProcesar.length - indice;
+        break;
+      }
       const hec = await sincronizarConversacionCw(convCw, res, tocadas, {
         existente,
         ventanaDedupe: !opciones.completa,
         perPageMensajes: opciones.completa ? 100 : 40,
         refrescarCliente: opciones.completa,
+        completa: opciones.completa,
+        deadline,
       });
       if (!opciones.completa && hec.ok && hec.nuevos === 0 && hec.actualizados === 0) {
         marcarSinNovedades(convCw, hec.errores === 0);

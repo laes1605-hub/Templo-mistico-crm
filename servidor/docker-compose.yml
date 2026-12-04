@@ -87,6 +87,33 @@ services:
     volumes:
       - chatwoot_storage:/app/storage
 
+  # Mantiene el CRM al día AUNQUE LA APP ESTÉ CERRADA. El dashboard sólo
+  # sondea mientras está abierto; sin este cron (o sin el webhook directo de
+  # Chatwoot), los mensajes de días sin abrir la app sólo se recuperaban al
+  # abrirla. Cada 30 s llama al sondeo delta de Vercel (1 consulta a Chatwoot
+  # + 1 a Supabase cuando no hay novedades) y cada 10 min una pasada normal
+  # que atrapa chats fuera de las primeras páginas. El webhook directo
+  # (Chatwoot → /api/chatwoot/webhook) sigue siendo el camino instantáneo.
+  #   CRM_SYNC_URL en .env si el dominio de Vercel cambia.
+  sync-cron:
+    image: curlimages/curl:8.11.1
+    restart: unless-stopped
+    environment:
+      - CRM_SYNC_URL=${CRM_SYNC_URL:-https://templo-mistico-crm.vercel.app/api/chatwoot/sync}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "sync-cron: sondeo delta cada 30 s, pasada normal cada 10 min -> $$CRM_SYNC_URL"
+        i=0
+        while true; do
+          curl -sS -m 55 -X POST "$$CRM_SYNC_URL?rapido=1" -o /dev/null || echo "sync-cron: fallo el sondeo (se reintenta en 30 s)"
+          i=$$((i+1))
+          if [ $$((i % 20)) -eq 0 ]; then
+            curl -sS -m 55 -X POST "$$CRM_SYNC_URL" -o /dev/null || echo "sync-cron: fallo la pasada normal"
+          fi
+          sleep 30
+        done
+
 volumes:
   caddy_data:
   caddy_config:

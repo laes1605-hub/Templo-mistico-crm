@@ -35,6 +35,26 @@ docker compose logs -f --tail=50 chatwoot  # logs de un servicio
 docker compose pull && docker compose up -d   # actualizar todo
 ```
 
+## Sincronización 24/7 del CRM (`sync-cron`)
+
+El dashboard del CRM sólo sondea Chatwoot **mientras la app está abierta**.
+Para que las conversaciones estén al día aunque la app lleve días cerrada,
+el stack incluye el servicio `sync-cron`: cada 30 s llama al sondeo delta de
+Vercel (`/api/chatwoot/sync?rapido=1`) y cada 10 min a una pasada normal.
+Cuando no hay novedades cuesta 1 consulta a Chatwoot + 1 a Supabase.
+
+```bash
+cd /opt/templo
+docker compose up -d sync-cron      # activarlo (tras actualizar el repo)
+docker compose logs -f sync-cron    # ver que late cada 30 s
+```
+
+- Si el dominio de Vercel cambia: `CRM_SYNC_URL=https://.../api/chatwoot/sync` en `.env`.
+- El camino **instantáneo** sigue siendo el webhook directo de Chatwoot
+  (`https://templo-mistico-crm.vercel.app/api/chatwoot/webhook`, evento
+  `message_created`): el cron es la red de seguridad que además recupera
+  lo que el webhook haya perdido. Ver `../SINCRONIZACION-CHATWOOT.md`.
+
 ## Respaldos (configurados)
 
 1. **Cron diario 3 AM** → dumps de `chatwoot_production` y `evolution` en `/root/backups` (retención 7 días).

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "crons": [
+    {
+      "path": "/api/chatwoot/sync?completa=1&max=30",
+      "schedule": "0 9 * * *"
+    }
+  ]
+}

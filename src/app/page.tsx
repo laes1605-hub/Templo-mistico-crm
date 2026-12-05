@@ -542,7 +542,7 @@ export default function CRMApp() {
       refrescoTimer = setTimeout(() => {
         refrescoTimer = null;
         fetchConversaciones(false);
-      }, 1500);
+      }, 300);
     };
 
     let clientesTimer: ReturnType<typeof setTimeout> | null = null;
@@ -792,7 +792,27 @@ export default function CRMApp() {
         const abierta = typeof document !== "undefined" && document.visibilityState === "visible";
         const convAbierta = selectedConvRef.current;
         const estaEnChat = convAbierta && (convAbierta.id === msg.conversacion_id || (convAbierta.all_conv_ids && convAbierta.all_conv_ids.includes(msg.conversacion_id)));
+
+        // Actualizar la bandeja al instante (sin esperar el refetch de r-conv)
+        setConversaciones((prev) => {
+          const idx = prev.findIndex((c: any) => c.id === msg.conversacion_id || (c.all_conv_ids && c.all_conv_ids.includes(msg.conversacion_id)));
+          if (idx < 0) return prev;
+          const actual = prev[idx];
+          const actualizado = {
+            ...actual,
+            ultimo_mensaje: msg.contenido || actual.ultimo_mensaje,
+            ultimo_mensaje_en: msg.creado_en || new Date().toISOString(),
+            no_leidos: estaEnChat && abierta ? 0 : (Number(actual.no_leidos) || 0) + 1,
+          };
+          const resto = prev.filter((_: any, i: number) => i !== idx);
+          return [actualizado, ...resto];
+        });
+
         if (abierta && estaEnChat) {
+          setMensajes((prev) => {
+            if (prev.some((m) => m.id === msg.id)) return prev;
+            return [...prev, msg];
+          });
           marcarLeido(msg.conversacion_id);
           return;
         }
@@ -1694,7 +1714,7 @@ export default function CRMApp() {
         0
       );
       const chatwootAdelanta =
-        actMax > 0 && localMax > 0 && actMax > localMax + 3000 && Date.now() - ultimoRefrescoAdelantoRef.current > 30_000;
+        actMax > 0 && localMax > 0 && actMax > localMax + 1000 && Date.now() - ultimoRefrescoAdelantoRef.current > 3_000;
       if (data && (data.mensajes_nuevos > 0 || data.mensajes_actualizados > 0 || data.conversaciones_nuevas > 0 || chatwootAdelanta || !opciones.silencioso)) {
         if (chatwootAdelanta) ultimoRefrescoAdelantoRef.current = Date.now();
         fetchConversaciones(false);
@@ -1878,8 +1898,8 @@ export default function CRMApp() {
     // Supabase. El realtime (+ el webhook de Chatwoot, si está configurado)
     // already empuja los cambios en <1 s, así que estos sondeos son sólo red
     // de seguridad. Si subís el webhook, se pueden espaciar aún más.
-    const t1 = setInterval(ticBandeja, 12_000);
-    const t2 = setInterval(ticChatAbierto, 6_000);
+    const t1 = setInterval(ticBandeja, 5_000);
+    const t2 = setInterval(ticChatAbierto, 2_500);
     // Respaldo: una pasada completa ocasional (atrapa chats que bajaron de las
     // primeras páginas del listado y repara pies de foto/adjuntos).
     const t3 = setInterval(() => {
@@ -3592,9 +3612,12 @@ export default function CRMApp() {
     if (data) setTareasCliente(data);
   }
 
+  const selectedConvId = selectedConv?.id || "";
+  const selectedConvIdsKey = (selectedConv?.all_conv_ids || (selectedConv?.id ? [selectedConv.id] : [])).join(",");
+
   useEffect(() => {
-    if (!selectedConv) return;
-    const ids = selectedConv.all_conv_ids || [selectedConv.id];
+    if (!selectedConvId) return;
+    const ids = selectedConvIdsKey ? selectedConvIdsKey.split(",").filter(Boolean) : [selectedConvId];
     const msgSub = supabase.channel(`r-msg-convs`)
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "mensajes" },
         (payload) => {
@@ -3648,7 +3671,7 @@ export default function CRMApp() {
         }
       ).subscribe();
     return () => { supabase.removeChannel(msgSub); };
-  }, [selectedConv]);
+  }, [selectedConvId, selectedConvIdsKey]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });

@@ -521,9 +521,10 @@ export default function CRMApp() {
     void actualizarRespuestasRapidas().then(setRespuestasRapidas);
     // Recalcular mensajes no leídos (cubre los que llegaron con la app cerrada)
     sincronizarNoLeidos();
-    // Sincronizar con Chatwoot al abrir: trae lo que haya perdido el webhook
-    // de n8n (mensajes nuevos, chats nuevos, contactos nuevos).
-    sincronizarConChatwoot({ silencioso: true });
+    // Sincronizar con Chatwoot al abrir: fuerza actualización de los chats
+    // recientes con presupuesto acotado (7 s) para no dar 504 en Vercel;
+    // si quedan pendientes, encadena pasadas automáticamente.
+    sincronizarConChatwoot({ silencioso: true, completa: true, max: 15, presupuesto: 7 });
 
     // Y aprovechar el rato libre para copiar a Storage los adjuntos recientes
     // que todavía viven en Chatwoot (unas pocas copias por sesión; el resto se
@@ -1685,7 +1686,7 @@ export default function CRMApp() {
   }
 
   async function sincronizarConChatwoot(
-    opciones: { conversacionId?: string | number; completa?: boolean; silencioso?: boolean; rapido?: boolean } = {}
+    opciones: { conversacionId?: string | number; completa?: boolean; silencioso?: boolean; rapido?: boolean; max?: number; presupuesto?: number } = {}
   ) {
     // Cada tipo de sondeo tiene su propio candado: un sondeo del chat abierto
     // no bloquea el de la bandeja ni viceversa (antes se pisaban entre sí).
@@ -1702,6 +1703,8 @@ export default function CRMApp() {
       if (opciones.conversacionId) params.set("conversacionId", String(opciones.conversacionId));
       if (opciones.completa) params.set("completa", "1");
       if (opciones.rapido) params.set("rapido", "1");
+      if (opciones.max) params.set("max", String(opciones.max));
+      params.set("presupuesto", String(opciones.presupuesto ?? 7));
       const res = await fetch(`/api/chatwoot/sync?${params.toString()}`, { method: "POST" });
       const data = await res.json().catch(() => null);
       // Chatwoot reporta su actividad más reciente (aunque el sondeo no haya

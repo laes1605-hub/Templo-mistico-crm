@@ -240,34 +240,87 @@ export function reproducirPopAviso() {
 }
 
 /**
+ * Parsea YYYY-MM-DD en hora local (evita el desfase UTC de `new Date("YYYY-MM-DD")`).
+ */
+function parsearFechaLocal(fecha: string): Date | null {
+  const m = String(fecha || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) {
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 9, 0, 0, 0);
+  }
+  const d = new Date(fecha);
+  if (Number.isNaN(d.getTime())) return null;
+  d.setHours(9, 0, 0, 0);
+  return d;
+}
+
+/**
  * Programa recordatorios de tareas pendientes (solo APK/Android).
- * Cada tarea con fecha futura genera una notificación a las 9:00 de ese día.
- * Usa ids estables por tarea: reprogramar no duplica.
+ * - Cancela recordatorios anteriores de tareas completadas o eliminadas.
+ * - Cada tarea pendiente con fecha futura genera una notificación a las 9:00 AM locales.
+ * - Si hay tareas pendientes para hoy o vencidas, programa un resumen diario a las 9:00 AM.
  */
 export async function scheduleTaskReminders(tareas: any[]) {
-  if (!isNative() || !getNotifPref()) return;
-  if (!(await hasNotificationPermission())) return;
+  if (!isNative()) return;
+
+  try {
+    // Limpiar recordatorios de tareas anteriores para no dejar avisos de tareas ya completadas
+    const pendientes = await LocalNotifications.getPending();
+    const idsTareas = (pendientes?.notifications || [])
+      .filter((n) => n.id >= 200000 && n.id < 300000)
+      .map((n) => ({ id: n.id }));
+    if (idsTareas.length > 0) {
+      await LocalNotifications.cancel({ notifications: idsTareas });
+    }
+  } catch {
+    // Si no hay pendientes o falla la lectura, continuamos
+  }
+
+  if (!getNotifPref() || !(await hasNotificationPermission())) return;
+
   try {
     await initializeNotificationChannels();
     const ahora = Date.now();
-    const notifications = (tareas || [])
-      .filter((t) => t && !t.completada && t.fecha_vencimiento)
-      .map((t) => {
-        const d = new Date(t.fecha_vencimiento);
-        d.setHours(9, 0, 0, 0);
-        return { t, at: d };
-      })
-      .filter(({ at }) => at.getTime() > ahora)
-      .slice(0, 50)
+    const tareasPendientes = (tareas || []).filter((t) => t && !t.completada);
+
+    const notifications: any[] = tareasPendientes
+      .filter((t) => t.fecha_vencimiento)
+      .map((t) => ({ t, at: parsearFechaLocal(t.fecha_vencimiento) }))
+      .filter((item): item is { t: any; at: Date } => Boolean(item.at) && item.at!.getTime() > ahora)
+      .slice(0, 49)
       .map(({ t, at }) => ({
-        id: 200000 + (hashId(String(t.id)) % 100000),
+        id: 200001 + (hashId(String(t.id)) % 99998),
         title: "📋 Tarea pendiente",
         body: t.titulo || "Tienes una tarea para hoy",
         smallIcon: "ic_stat_templo",
         channelId: NOTIFICATION_CHANNELS.TASK_REMINDERS,
         group: NOTIFICATION_CHANNELS.TASK_REMINDERS,
+        foreground: true,
+        isExactNotification: false,
         schedule: { at, allowWhileIdle: true },
       }));
+
+    // Resumen diario a las 9:00 AM si hay tareas pendientes (incluyendo vencidas o sin fecha)
+    if (tareasPendientes.length > 0) {
+      notifications.push({
+        id: 200000,
+        title: "📋 Tareas pendientes (9:00 AM)",
+        body:
+          tareasPendientes.length === 1
+            ? tareasPendientes[0].titulo || "Tienes 1 tarea pendiente por revisar."
+            : `Tienes ${tareasPendientes.length} tareas pendientes por revisar.`,
+        smallIcon: "ic_stat_templo",
+        channelId: NOTIFICATION_CHANNELS.TASK_REMINDERS,
+        group: NOTIFICATION_CHANNELS.TASK_REMINDERS,
+        foreground: true,
+        isExactNotification: false,
+        schedule: {
+          on: { hour: 9, minute: 0 },
+          repeats: true,
+          allowWhileIdle: true,
+        },
+      });
+    }
+
     if (notifications.length > 0) {
       await LocalNotifications.schedule({ notifications });
     }

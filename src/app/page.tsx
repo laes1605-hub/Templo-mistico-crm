@@ -406,6 +406,7 @@ export default function CRMApp() {
   const [montoTotal, setMontoTotal] = useState("");
   const [numeroCuotas, setNumeroCuotas] = useState("2");
   const [fechaInicial, setFechaInicial] = useState("");
+  const [horaAgendada, setHoraAgendada] = useState("");
   // Cuotas: fecha de CADA cuota (índice 0 = primera, sigue a fechaInicial).
   // Por defecto una por mes desde la primera; cada una se puede editar.
   const [fechasCuotas, setFechasCuotas] = useState<string[]>([]);
@@ -4488,7 +4489,9 @@ export default function CRMApp() {
     const montoConvertido = convertirACOP(t, monedaPago, tasaNum, comisionNum);
 
     const arr: any[] = [];
+    const etiquetaHora = horaAgendada.trim() ? `📹 ${horaAgendada.trim()}` : "";
     if (tipoPago === "unico") {
+      const notaBase = notaPago.trim() || `Pago único ${monedaPago}`;
       arr.push({ 
         cliente_id: clienteActual.id, 
         monto: t,
@@ -4500,7 +4503,7 @@ export default function CRMApp() {
         fecha_vencimiento: fechaUnicaISO, 
         estado: "pendiente", 
         metodo_pago: metodoPago, 
-        notas: notaPago || `Pago único ${monedaPago}` 
+        notas: etiquetaHora ? `${notaBase} · ${etiquetaHora}` : notaBase 
       });
     } else {
       const n = nCuotasLimite(numeroCuotas);
@@ -4516,6 +4519,7 @@ export default function CRMApp() {
         return;
       }
       for (let i = 0; i < n; i++) {
+        const notaCuota = `Cuota ${i + 1}/${n} ${monedaPago}${notaPago ? " - " + notaPago : ""}`;
         arr.push({ 
           cliente_id: clienteActual.id, 
           monto: mCuota,
@@ -4527,7 +4531,7 @@ export default function CRMApp() {
           fecha_vencimiento: fechas[i], 
           estado: "pendiente", 
           metodo_pago: metodoPago, 
-          notas: `Cuota ${i + 1}/${n} ${monedaPago}${notaPago ? " - " + notaPago : ""}` 
+          notas: i === 0 && etiquetaHora ? `${notaCuota} · ${etiquetaHora}` : notaCuota 
         });
       }
     }
@@ -6055,8 +6059,11 @@ export default function CRMApp() {
                               <span>cuotas</span>
                             </div>
                             <div>
-                              <label className="text-[9px] text-gray-500 font-bold uppercase block mb-0.5">Primera cuota</label>
-                              <input type="date" value={fechaInicial} onChange={(e) => cambiarFechaInicialCuotas(e.target.value)} className="w-full bg-surface border border-border rounded-lg px-2 py-1.5 text-xs text-gray-400 focus:outline-none" />
+                              <label className="text-[9px] text-gray-500 font-bold uppercase block mb-0.5">Primera cuota y hora videollamada (24h)</label>
+                              <div className="flex gap-1.5">
+                                <input type="date" value={fechaInicial} onChange={(e) => cambiarFechaInicialCuotas(e.target.value)} className="flex-1 min-w-0 bg-surface border border-border rounded-lg px-2 py-1.5 text-xs text-gray-400 focus:outline-none" />
+                                <input type="time" value={horaAgendada} onChange={(e) => setHoraAgendada(e.target.value)} title="Hora agendada videollamada (24h)" className="w-24 bg-surface border border-border rounded-lg px-2 py-1.5 text-xs text-gray-300 focus:outline-none focus:border-purple-500" />
+                              </div>
                             </div>
                             {fechasCuotas.length >= 2 && (
                               <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
@@ -6071,7 +6078,13 @@ export default function CRMApp() {
                             <p className="text-[9px] text-gray-600">Por defecto una cuota por mes desde la primera; cada fecha se puede editar.</p>
                           </div>
                         ) : (
-                          <input type="date" value={fechaInicial} onChange={(e) => setFechaInicial(e.target.value)} className="w-full bg-surface border border-border rounded-lg px-2 py-1.5 text-xs text-gray-400 focus:outline-none" />
+                          <div>
+                            <label className="text-[9px] text-gray-500 font-bold uppercase block mb-0.5">Fecha de pago y hora videollamada (24h)</label>
+                            <div className="flex gap-1.5">
+                              <input type="date" value={fechaInicial} onChange={(e) => setFechaInicial(e.target.value)} className="flex-1 min-w-0 bg-surface border border-border rounded-lg px-2 py-1.5 text-xs text-gray-400 focus:outline-none" />
+                              <input type="time" value={horaAgendada} onChange={(e) => setHoraAgendada(e.target.value)} title="Hora agendada videollamada (24h)" className="w-24 bg-surface border border-border rounded-lg px-2 py-1.5 text-xs text-gray-300 focus:outline-none focus:border-purple-500" />
+                            </div>
+                          </div>
                         )}
                         <select value={metodoPago} onChange={(e) => setMetodoPago(e.target.value)} className="w-full bg-surface border border-border rounded-lg px-2 py-1.5 text-xs text-gray-300 focus:outline-none">
                           <option value="Nequi">Nequi</option>

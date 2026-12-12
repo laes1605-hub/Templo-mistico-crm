@@ -526,6 +526,9 @@ export default function CRMApp() {
     // recientes con presupuesto acotado (7 s) para no dar 504 en Vercel;
     // si quedan pendientes, encadena pasadas automáticamente.
     sincronizarConChatwoot({ silencioso: true, completa: true, max: 15, presupuesto: 7 });
+    // Sincronización directa contra Evolution (WhatsApp Personal): cubre
+    // cualquier mensaje que no haya pasado por Chatwoot.
+    sincronizarConEvolution({ silencioso: true, completa: true, presupuesto: 7 });
 
     // Y aprovechar el rato libre para copiar a Storage los adjuntos recientes
     // que todavía viven en Chatwoot (unas pocas copias por sesión; el resto se
@@ -566,6 +569,12 @@ export default function CRMApp() {
     const rrSub = supabase.channel("r-rr").on("postgres_changes", { event: "*", schema: "public", table: "respuestas_rapidas" }, () => {
       void actualizarRespuestasRapidas().then(setRespuestasRapidas);
     }).subscribe();
+    const cfgSub = supabase.channel("r-cfg").on("postgres_changes", { event: "*", schema: "public", table: "config_general" }, (payload) => {
+      const fila = payload.new as any;
+      if (fila?.clave === "evolution_personal_estado" && fila?.valor) {
+        setEstadoEvolutionPersonal(String(fila.valor).trim().toLowerCase());
+      }
+    }).subscribe();
 
     return () => {
       if (refrescoTimer) clearTimeout(refrescoTimer);
@@ -577,6 +586,7 @@ export default function CRMApp() {
       supabase.removeChannel(tarSub);
       supabase.removeChannel(pipeSub);
       supabase.removeChannel(rrSub);
+      supabase.removeChannel(cfgSub);
     };
   }, []);
 
@@ -813,6 +823,7 @@ export default function CRMApp() {
         if (abierta && estaEnChat) {
           setMensajes((prev) => {
             if (prev.some((m) => m.id === msg.id)) return prev;
+            if (msg.whatsapp_message_id && prev.some((m: any) => m.whatsapp_message_id === msg.whatsapp_message_id)) return prev;
             return [...prev, msg];
           });
           marcarLeido(msg.conversacion_id);
@@ -950,6 +961,9 @@ export default function CRMApp() {
           if (row.clave === "personal_label" && row.valor) setPersonalLabel(row.valor);
           if (row.clave === "templo_label" && row.valor) setTemploLabel(row.valor);
           if (row.clave === "vencidos_auto") setVencidosAuto(row.valor !== "false");
+          if (row.clave === "evolution_personal_estado" && row.valor) {
+            setEstadoEvolutionPersonal(String(row.valor).trim().toLowerCase());
+          }
         });
       }
     } catch (e) {
@@ -1652,17 +1666,56 @@ export default function CRMApp() {
   // mensaje llega empujado por el propio Chatwoot en <1 s y Supabase Realtime
   // lo refleja en el dashboard al instante.
   const [sincronizandoCW, setSincronizandoCW] = useState(false);
+  // Estado en vivo de la sesión WhatsApp Personal (Evolution API: "open" / "close" / "connecting")
+  const [estadoEvolutionPersonal, setEstadoEvolutionPersonal] = useState<string | null>(null);
   // Aviso visible tras pulsar 🔄 (resultado de la sincronización + diagnóstico)
   const [avisoSync, setAvisoSync] = useState<string | null>(null);
   const sincronizandoCWRef = useRef(false);      // pasadas completas / manuales
   const sincronizandoRapidoRef = useRef(false);  // delta de bandeja (5 s)
   const sincronizandoChatRef = useRef(false);    // chat abierto (2.5 s), lock propio
   const ultimoRefrescoAdelantoRef = useRef(0);   // cooldown del refresco por "Chatwoot va adelantado"
+  const sincronizandoEvoRef = useRef(false);
+  const sincronizandoEvoRapidoRef = useRef(false);
+  const sincronizandoEvoChatRef = useRef(false);
+  const ultimoRefrescoEvoAdelantoRef = useRef(0);
   // Backlog tras días con la app cerrada: si una pasada reporta `pendientes`
   // (no alcanzó a procesar todo por el presupuesto de tiempo de Vercel o el
   // tope del modo rápido), se encadena otra enseguida hasta ponerse al día.
   const continuacionesSyncRef = useRef(0);
   const continuacionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /** Refresca en delta los mensajes recientes del chat abierto (sin re-bajar todo). */
+  async function refrescarMensajesDelta(convAbierta: any) {
+    if (!convAbierta) return;
+    const idsConv = convAbierta.all_conv_ids || [convAbierta.id];
+    const actuales = mensajesRef.current;
+    const ultimoTs = actuales.length > 0
+      ? Math.max(...actuales.map((m: any) => Date.parse(m.creado_en) || 0))
+      : 0;
+    let q = supabase
+      .from("mensajes")
+      .select("id, conversacion_id, tipo, tipo_contenido, contenido, url_archivo, creado_en, chatwoot_message_id, whatsapp_message_id")
+      .in("conversacion_id", idsConv)
+      .order("creado_en", { ascending: true });
+    if (ultimoTs > 0) q = q.gt("creado_en", new Date(ultimoTs - 5 * 60_000).toISOString());
+    const { data: msgs } = await q;
+    if (msgs && msgs.length > 0) {
+      setMensajes((prev) => {
+        const porId = new Map<string, any>(prev.map((m: any) => [String(m.id), m]));
+        let cambio = false;
+        for (const n of msgs) {
+          const clave = String(n.id);
+          const previo = porId.get(clave);
+          if (!previo || JSON.stringify(previo) !== JSON.stringify(n)) cambio = true;
+          porId.set(clave, n);
+        }
+        if (!cambio) return prev;
+        return Array.from(porId.values()).sort(
+          (a: any, b: any) => (Date.parse(a.creado_en) || 0) - (Date.parse(b.creado_en) || 0)
+        );
+      });
+    }
+  }
 
   /**
    * TODAS las conversaciones de Chatwoot que pertenecen a este chat del CRM.
@@ -1722,7 +1775,6 @@ export default function CRMApp() {
       if (data && (data.mensajes_nuevos > 0 || data.mensajes_actualizados > 0 || data.conversaciones_nuevas > 0 || chatwootAdelanta || !opciones.silencioso)) {
         if (chatwootAdelanta) ultimoRefrescoAdelantoRef.current = Date.now();
         fetchConversaciones(false);
-        // Si hay un chat abierto, refrescar sus mensajes con lo nuevo.
         const convAbierta = selectedConvRef.current;
         const idsConvAbierta = opciones.conversacionId
           ? String(opciones.conversacionId).split(",").map((s) => s.trim())
@@ -1733,41 +1785,10 @@ export default function CRMApp() {
           return idsConvAbierta.some((id) => propios.includes(id));
         };
         if (convAbierta && esDelChatAbierto(convAbierta)) {
-          // AHORRO DE EGRESS: antes se re-descargaba la conversación completa
-          // (con audios/imágenes en base64) en cada tic con novedades. Ahora
-          // solo se piden los mensajes desde ~5 min antes del último conocido
-          // y se fusionan por id con los que ya están en pantalla.
-          const idsConv = convAbierta.all_conv_ids || [convAbierta.id];
-          const actuales = mensajesRef.current;
-          const ultimoTs = actuales.length > 0
-            ? Math.max(...actuales.map((m: any) => Date.parse(m.creado_en) || 0))
-            : 0;
-          let q = supabase.from("mensajes").select("id, conversacion_id, tipo, tipo_contenido, contenido, url_archivo, creado_en, chatwoot_message_id").in("conversacion_id", idsConv).order("creado_en", { ascending: true });
-          if (ultimoTs > 0) q = q.gt("creado_en", new Date(ultimoTs - 5 * 60_000).toISOString());
-          const { data: msgs } = await q;
-          if (msgs && msgs.length > 0) {
-            setMensajes((prev) => {
-              const porId = new Map<string, any>(prev.map((m: any) => [String(m.id), m]));
-              let cambio = false;
-              for (const n of msgs) {
-                const clave = String(n.id);
-                const previo = porId.get(clave);
-                if (!previo || JSON.stringify(previo) !== JSON.stringify(n)) cambio = true;
-                porId.set(clave, n);
-              }
-              if (!cambio) return prev;
-              return Array.from(porId.values()).sort(
-                (a: any, b: any) => (Date.parse(a.creado_en) || 0) - (Date.parse(b.creado_en) || 0)
-              );
-            });
-          }
+          await refrescarMensajesDelta(convAbierta);
         }
       }
-      // ¿Quedaron conversaciones con novedades sin procesar? (pasada cortada
-      // por el presupuesto de tiempo o por el tope de 8 del modo rápido).
-      // Encadenar otra pasada completa en ~1,5 s en vez de esperar 10 min:
-      // es lo que pone la app al día tras varios días cerrada. Tope de 40
-      // continuaciones seguidas para no iterar en vano si algo va mal.
+      // ¿Quedaron conversaciones con novedades sin procesar?
       if (Number(data?.pendientes) > 0) {
         continuacionesSyncRef.current += 1;
         if (continuacionesSyncRef.current <= 40 && !continuacionTimerRef.current) {
@@ -1790,30 +1811,85 @@ export default function CRMApp() {
   }
 
   /**
-   * Botón 🔄 Chatwoot: reparación completa (acotada a las 30 conversaciones
-   * más recientes para no agotar el minuto de Vercel) + diagnóstico de la
-   * cadena WhatsApp Personal → Evolution → Chatwoot → Supabase con veredicto
-   * visible. Antes el botón no decía NADA: si algo estaba roto (QR caducado,
-   * Chatwoot caído, sync fallando) el usuario sólo veía que "no se actualiza".
+   * Reconciliación DIRECTA contra Evolution API (WhatsApp Personal).
+   * Rescata mensajes del número personal que no pasaron por Chatwoot,
+   * actualiza el estado en vivo de la sesión (open/close) y repinta si
+   * Supabase Realtime se durmió en la APK.
+   */
+  async function sincronizarConEvolution(
+    opciones: { telefono?: string; completa?: boolean; silencioso?: boolean; rapido?: boolean; presupuesto?: number } = {}
+  ) {
+    const lock = opciones.telefono
+      ? sincronizandoEvoChatRef
+      : opciones.rapido
+        ? sincronizandoEvoRapidoRef
+        : sincronizandoEvoRef;
+    if (lock.current) return;
+    lock.current = true;
+    try {
+      const params = new URLSearchParams();
+      if (opciones.telefono) params.set("telefono", opciones.telefono);
+      if (opciones.completa) params.set("completa", "1");
+      if (opciones.rapido) params.set("rapido", "1");
+      params.set("presupuesto", String(opciones.presupuesto ?? 7));
+      const res = await fetch(`/api/evolution/sync?${params.toString()}`, { method: "POST" });
+      const data = await res.json().catch(() => null);
+      if (data?.estado_conexion) {
+        setEstadoEvolutionPersonal(String(data.estado_conexion).trim().toLowerCase());
+      }
+      const actMax = Number(data?.actividad_maxima_ms) || 0;
+      const localMax = conversacionesRef.current.reduce(
+        (max: number, c: any) => Math.max(max, Date.parse(c?.ultimo_mensaje_en || "") || 0),
+        0
+      );
+      const evoAdelanta =
+        actMax > 0 && localMax > 0 && actMax > localMax + 1000 && Date.now() - ultimoRefrescoEvoAdelantoRef.current > 3_000;
+      if (data && (data.mensajes_nuevos > 0 || data.mensajes_actualizados > 0 || evoAdelanta || !opciones.silencioso)) {
+        if (evoAdelanta) ultimoRefrescoEvoAdelantoRef.current = Date.now();
+        fetchConversaciones(false);
+        const convAbierta = selectedConvRef.current;
+        if (convAbierta) {
+          await refrescarMensajesDelta(convAbierta);
+        }
+      }
+    } catch (e) {
+      console.warn("Sincronización directa con Evolution falló (se reintentará):", e);
+    } finally {
+      lock.current = false;
+    }
+  }
+
+  /**
+   * Botón 🔄: reparación completa en paralelo (Chatwoot + Evolution directo)
+   * + diagnóstico de la cadena WhatsApp Personal → Evolution → Chatwoot → Supabase.
    */
   async function sincronizarManualChatwoot() {
     if (sincronizandoCWRef.current) return;
     sincronizandoCWRef.current = true;
     setSincronizandoCW(true);
     setAvisoSync(null);
-    let data: any = null;
+    let dataCW: any = null;
+    let dataEvo: any = null;
     try {
-      const res = await fetch("/api/chatwoot/sync?completa=1&max=30", { method: "POST" });
-      data = await res.json().catch(() => null);
+      const [resCW, resEvo] = await Promise.allSettled([
+        fetch("/api/chatwoot/sync?completa=1&max=30", { method: "POST" }).then((r) => r.json().catch(() => null)),
+        fetch("/api/evolution/sync?completa=1", { method: "POST" }).then((r) => r.json().catch(() => null)),
+      ]);
+      if (resCW.status === "fulfilled") dataCW = resCW.value;
+      if (resEvo.status === "fulfilled") dataEvo = resEvo.value;
+      if (dataEvo?.estado_conexion) {
+        setEstadoEvolutionPersonal(String(dataEvo.estado_conexion).trim().toLowerCase());
+      }
     } catch (e: any) {
-      alert(`No se pudo sincronizar con Chatwoot: ${e?.message || e}`);
+      alert(`No se pudo sincronizar: ${e?.message || e}`);
       sincronizandoCWRef.current = false;
       setSincronizandoCW(false);
       return;
     }
-    // Refrescar la bandeja con lo que haya traído la reparación.
+    // Refrescar bandeja y chat abierto con lo que haya traído la reparación.
     fetchConversaciones(false);
-    // Diagnóstico de la cadena: dice QUÉ eslabón está roto si algo no llega.
+    if (selectedConvRef.current) void refrescarMensajesDelta(selectedConvRef.current);
+
     let diagnostico: any = null;
     try {
       const res = await fetch("/api/chatwoot/sync?diagnostico=1");
@@ -1824,12 +1900,19 @@ export default function CRMApp() {
       sincronizandoCWRef.current = false;
       setSincronizandoCW(false);
     }
+    const nuevasConvs = Number(dataCW?.conversaciones_nuevas || 0);
+    const nuevosMsgs = Number(dataCW?.mensajes_nuevos || 0) + Number(dataEvo?.mensajes_nuevos || 0);
+    const actMsgs = Number(dataCW?.mensajes_actualizados || 0) + Number(dataEvo?.mensajes_actualizados || 0);
+    const errores = [
+      ...(Array.isArray(dataCW?.errores) ? dataCW.errores : []),
+      ...(Array.isArray(dataEvo?.errores) ? dataEvo.errores : []),
+    ];
     const partes: string[] = [];
-    const hayErrores = Array.isArray(data?.errores) && data.errores.length > 0;
-    if (data?.conversaciones_nuevas > 0) partes.push(`${data.conversaciones_nuevas} chat(s) nuevo(s)`);
-    if (data?.mensajes_nuevos > 0) partes.push(`${data.mensajes_nuevos} mensaje(s)`);
-    if (data?.mensajes_actualizados > 0) partes.push(`${data.mensajes_actualizados} completado(s)`);
-    if (hayErrores) partes.push(`${data.errores.length} error(es): ${String(data.errores[0]).slice(0, 120)}`);
+    const hayErrores = errores.length > 0;
+    if (nuevasConvs > 0) partes.push(`${nuevasConvs} chat(s) nuevo(s)`);
+    if (nuevosMsgs > 0) partes.push(`${nuevosMsgs} mensaje(s)`);
+    if (actMsgs > 0) partes.push(`${actMsgs} completado(s)`);
+    if (hayErrores) partes.push(`${errores.length} error(es): ${String(errores[0]).slice(0, 120)}`);
     if (diagnostico && diagnostico.estado && diagnostico.estado !== "ok") {
       const hallazgos = (Array.isArray(diagnostico.hallazgos) ? diagnostico.hallazgos : [])
         .filter((h: any) => h && h.estado !== "ok")
@@ -1865,65 +1948,7 @@ export default function CRMApp() {
     window.addEventListener("keydown", registrarActividad, { passive: true });
     window.addEventListener("touchstart", registrarActividad, { passive: true });
 
-    const ticBandeja = () => {
-      if (!visible() || !enLinea()) return;
-      // Si el usuario no ha interactuado en más de 2 minutos, reducimos la frecuencia
-      const inactivo = Date.now() - ultimaActividad > 120_000;
-      if (inactivo && Math.random() > 0.2) return;
-      void sincronizarConChatwoot({ silencioso: true, rapido: true });
-      // Red de seguridad anti-realtime-muerto: si el websocket de Supabase no
-      // llegó (típico en la APK), la bandeja se repinta sola cada ~60 s aunque
-      // el sondeo no haya reportado nada nuevo. Sin esto, un mensaje guardado
-      // por el webhook podía quedar invisible hasta reabrir la app.
-      ticsDesdeRefresco += 1;
-      if (ticsDesdeRefresco >= 5) {
-        ticsDesdeRefresco = 0;
-        fetchConversaciones(false);
-      }
-    };
-    const ticChatAbierto = () => {
-      if (!visible() || !enLinea()) return;
-      const conv = selectedConvRef.current;
-      // TODAS las conversaciones de Chatwoot del chat unificado (API + Personal):
-      // si sólo se mira la principal, los mensajes del WhatsApp Personal que
-      // entran por la otra conversación no aparecían nunca.
-      const idsConv = idsChatwootDeConv(conv);
-      if (!idsConv) return;
-      const inactivo = Date.now() - ultimaActividad > 120_000;
-      if (inactivo && Math.random() > 0.2) return;
-      void sincronizarConChatwoot({
-        conversacionId: idsConv,
-        silencioso: true,
-        rapido: true,
-      });
-    };
-    // Frecuencias ajustadas para controlar Egress y Log Ingestion de Supabase
-    // (plan gratis): cada sondeo = 1 función en Vercel + varias consultas a
-    // Supabase. El realtime (+ el webhook de Chatwoot, si está configurado)
-    // already empuja los cambios en <1 s, así que estos sondeos son sólo red
-    // de seguridad. Si subís el webhook, se pueden espaciar aún más.
-    const t1 = setInterval(ticBandeja, 5_000);
-    const t2 = setInterval(ticChatAbierto, 2_500);
-    // Respaldo: una pasada completa ocasional (atrapa chats que bajaron de las
-    // primeras páginas del listado y repara pies de foto/adjuntos).
-    const t3 = setInterval(() => {
-      if (visible() && enLinea()) void sincronizarConChatwoot({ silencioso: true });
-    }, 600_000);
-    // Volver a la app tras horas/días en segundo plano: Android no siempre
-    // dispara visibilitychange al reanudar (WebView congelado o proceso
-    // recreado). Capacitor dispara "resume"; "focus" y "online" cubren los
-    // demás casos (volver de otra app, recuperar wifi/datos). Todo pasa por
-    // el mismo handler con debounce para no triplicar la pasada de puesta
-    // al día. Además, si el websocket de Supabase quedó cerrado tras el
-    // sueño largo, se reconecta en el acto (si no, sólo lo haría el
-    // heartbeat al cabo de un rato y los mensajes no llegarían en vivo).
-    let ultimoRegreso = 0;
-    const alVolver = () => {
-      if (!visible()) return;
-      const ahora = Date.now();
-      if (ahora - ultimoRegreso < 2000) return;
-      ultimoRegreso = ahora;
-      ultimaActividad = ahora;
+    const reconectarRealtimeSiCerrado = () => {
       try {
         const rt: any = (supabase as any).realtime;
         if (
@@ -1937,9 +1962,72 @@ export default function CRMApp() {
       } catch {
         /* el realtime es opcional: los sondeos cubren igual */
       }
+    };
+
+    const ticBandeja = () => {
+      if (!visible() || !enLinea()) return;
+      // Si el usuario no ha interactuado en más de 2 minutos, reducimos la frecuencia
+      const inactivo = Date.now() - ultimaActividad > 120_000;
+      if (inactivo && Math.random() > 0.2) return;
+      reconectarRealtimeSiCerrado();
+      void sincronizarConChatwoot({ silencioso: true, rapido: true });
+      void sincronizarConEvolution({ silencioso: true, rapido: true });
+      // Red de seguridad anti-realtime-muerto: si el websocket de Supabase no
+      // llegó (típico en la APK), la bandeja se repinta sola cada ~60 s aunque
+      // el sondeo no haya reportado nada nuevo.
+      ticsDesdeRefresco += 1;
+      if (ticsDesdeRefresco >= 5) {
+        ticsDesdeRefresco = 0;
+        fetchConversaciones(false);
+      }
+    };
+    const ticChatAbierto = () => {
+      if (!visible() || !enLinea()) return;
+      const conv = selectedConvRef.current;
+      if (!conv) return;
+      const inactivo = Date.now() - ultimaActividad > 120_000;
+      if (inactivo && Math.random() > 0.2) return;
+      const idsConv = idsChatwootDeConv(conv);
+      if (idsConv) {
+        void sincronizarConChatwoot({
+          conversacionId: idsConv,
+          silencioso: true,
+          rapido: true,
+        });
+      }
+      const tel = getTelefonoE164(conv?.clientes, conv);
+      if (tel && !tel.startsWith("revisar")) {
+        void sincronizarConEvolution({
+          telefono: tel,
+          silencioso: true,
+          rapido: true,
+        });
+      }
+    };
+    const t1 = setInterval(ticBandeja, 5_000);
+    const t2 = setInterval(ticChatAbierto, 2_500);
+    // Respaldo: una pasada completa ocasional (atrapa chats que bajaron de las
+    // primeras páginas del listado y repara pies de foto/adjuntos).
+    const t3 = setInterval(() => {
+      if (visible() && enLinea()) {
+        void sincronizarConChatwoot({ silencioso: true });
+        void sincronizarConEvolution({ silencioso: true });
+      }
+    }, 600_000);
+    let ultimoRegreso = 0;
+    const alVolver = () => {
+      if (!visible()) return;
+      const ahora = Date.now();
+      if (ahora - ultimoRegreso < 2000) return;
+      ultimoRegreso = ahora;
+      ultimaActividad = ahora;
+      reconectarRealtimeSiCerrado();
+      fetchConversaciones(false);
+      if (selectedConvRef.current) void refrescarMensajesDelta(selectedConvRef.current);
       ticBandeja();
       ticChatAbierto();
       void sincronizarConChatwoot({ silencioso: true });
+      void sincronizarConEvolution({ silencioso: true });
     };
     document.addEventListener("visibilitychange", alVolver);
     document.addEventListener("resume", alVolver);
@@ -3585,12 +3673,15 @@ export default function CRMApp() {
       conversacionIds: conv.all_conv_ids && conv.all_conv_ids.length ? conv.all_conv_ids : [conv.id],
       limite: 4,
     });
-    // Traer el historial fresco directo de Chatwoot para ESTE chat (todas sus
-    // conversaciones de Chatwoot: la del WhatsApp API y la del Personal)
+    // Traer el historial fresco directo de Chatwoot y de Evolution para ESTE chat
     {
       const idsConv = idsChatwootDeConv(conv);
       if (idsConv) {
         void sincronizarConChatwoot({ conversacionId: idsConv, silencioso: true });
+      }
+      const tel = getTelefonoE164(conv?.clientes, conv);
+      if (tel && !tel.startsWith("revisar")) {
+        void sincronizarConEvolution({ telefono: tel, silencioso: true });
       }
     }
   }
@@ -3600,7 +3691,7 @@ export default function CRMApp() {
     const ids = (typeof conv === "object" && conv?.all_conv_ids) ? conv.all_conv_ids : [convId];
     const { data } = await supabase
       .from("mensajes")
-      .select("id, conversacion_id, tipo, tipo_contenido, contenido, url_archivo, creado_en, chatwoot_message_id")
+      .select("id, conversacion_id, tipo, tipo_contenido, contenido, url_archivo, creado_en, chatwoot_message_id, whatsapp_message_id")
       .in("conversacion_id", ids)
       .order("creado_en", { ascending: true });
     if (data) setMensajes(data);
@@ -3629,8 +3720,10 @@ export default function CRMApp() {
           if (!nuevo || !ids.includes(nuevo.conversacion_id)) return;
           setMensajes((prev) => {
             if (prev.some((m) => m.id === nuevo.id)) return prev;
+            if (nuevo.whatsapp_message_id && prev.some((m: any) => m.whatsapp_message_id === nuevo.whatsapp_message_id)) return prev;
             const tNuevo = new Date(nuevo.creado_en).getTime();
-            const dup = prev.some((m) => {
+            const dup = prev.some((m: any) => {
+              if (m.whatsapp_message_id && nuevo.whatsapp_message_id && m.whatsapp_message_id !== nuevo.whatsapp_message_id) return false;
               const t = new Date(m.creado_en).getTime();
               const near = Math.abs(tNuevo - t) < 20000;
               const sameTipo = (m.tipo || "") === (nuevo.tipo || "");
@@ -5172,6 +5265,22 @@ export default function CRMApp() {
                     <Power className="w-3.5 h-3.5 flex-shrink-0" />
                     Luna apagada en todos los chats — toca para encender
                   </button>
+                )}
+
+                {/* WhatsApp Personal desconectado en Evolution: aviso en vivo */}
+                {estadoEvolutionPersonal && estadoEvolutionPersonal !== "open" && (
+                  <a
+                    href="https://evo-crmesteban.duckdns.org/manager"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-950/40 border border-amber-700/60 text-amber-200 text-[11px] font-semibold hover:bg-amber-900/40 transition-colors"
+                    title="Abre el panel de Evolution para escanear el código QR del WhatsApp Personal"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 text-amber-400" />
+                    <span className="min-w-0 truncate">
+                      WhatsApp Personal desconectado ({estadoEvolutionPersonal}) — toca para reconectar QR
+                    </span>
+                  </a>
                 )}
 
                 {/* Resultado visible del 🔄: qué trajo y, si algo está roto en la

@@ -1,0 +1,1310 @@
+/**
+ * Sincronización DIRECTA Evolution API ↔ Supabase (WhatsApp Personal).
+ *
+ * ¿Por qué existe?
+ * -----------------
+ * Antes, los mensajes del WhatsApp Personal recorrían:
+ *   WhatsApp → Evolution → Puente interno Evolution→Chatwoot → Chatwoot → CRM.
+ * Si ese puente interno fallaba (token vencido, timeout en Contabo, contacto
+ * con @lid sin número, caída puntual de Chatwoot), el mensaje se perdía para
+ * siempre aunque sí hubiera llegado a Evolution.
+ *
+ * Esta librería conecta Evolution directamente al CRM por dos vías:
+ *   1) Webhook en vivo: POST /api/evolution/webhook (MESSAGES_UPSERT + CONNECTION_UPDATE)
+ *   2) Reconciliación directa: GET/POST /api/evolution/sync (consulta directo
+ *      /chat/findChats y /chat/findMessages de Evolution como red de seguridad).
+ *
+ * Convive sin duplicados con Chatwoot y /api/send-message gracias al índice
+ * único (conversacion_id, whatsapp_message_id) y a la deduplicación por huella.
+ */
+
+import { subirMediaAStorage } from "./media-storage";
+import { nombreBaseDeTipo } from "./media-ingest";
+
+// ---------------------------------------------------------------------------
+// Configuración Supabase (mismo patrón servidor que sync-chatwoot.ts)
+// ---------------------------------------------------------------------------
+
+const SUPABASE_URL = (
+  process.env.SUPABASE_URL ||
+  process.env.NEXT_PUBLIC_SUPABASE_URL ||
+  "https://zcljlddtcoyfyvshlyfk.supabase.co"
+).replace(/\/$/, "");
+
+const SERVICE_ROLE_N8N =
+  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpjbGpsZGR0Y295Znl2c2hseWZrIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4ODQ0NTQ4NCwiZXhwIjoyMTA0MDIxNDg0fQ._iG5UHv6fUc4QvhA56WbJ_P7WhIg1vyz1R3B5EWUU90";
+
+const SUPABASE_KEY = (
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_SERVICE_KEY ||
+  SERVICE_ROLE_N8N
+).trim();
+
+function sbHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    apikey: SUPABASE_KEY,
+    Authorization: `Bearer ${SUPABASE_KEY}`,
+    "Content-Type": "application/json",
+    ...extra,
+  };
+}
+
+type Resp = { status: number; ok: boolean; json: any; texto: string };
+
+async function sbFetch(
+  ruta: string,
+  init: RequestInit = {},
+  timeoutMs = 15000
+): Promise<Resp> {
+  const controlador = new AbortController();
+  const timer = setTimeout(() => controlador.abort(), timeoutMs);
+  try {
+    const respuesta = await fetch(`${SUPABASE_URL}/rest/v1${ruta}`, {
+      ...init,
+      headers: sbHeaders(init.headers as Record<string, string>),
+      signal: controlador.signal,
+    });
+    const texto = await respuesta.text();
+    let json: any = null;
+    try {
+      json = texto ? JSON.parse(texto) : null;
+    } catch {
+      json = null;
+    }
+    return { status: respuesta.status, ok: respuesta.ok, json, texto };
+  } catch (e: any) {
+    const motivo =
+      e?.name === "AbortError" ? "tiempo de espera agotado" : e?.message || "error de red";
+    return { status: 0, ok: false, json: null, texto: motivo };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+let cacheColumnas: { expira: number; tablas: Record<string, Set<string>> } | null = null;
+
+async function columnasDe(tabla: string): Promise<Set<string> | null> {
+  const ahora = Date.now();
+  if (!cacheColumnas || cacheColumnas.expira < ahora) {
+    const spec = await sbFetch("/", { headers: { Prefer: "count=none" } }, 15000);
+    const tablas: Record<string, Set<string>> = {};
+    if (spec.ok && spec.json) {
+      const defs = spec.json?.definitions || spec.json?.components?.schemas || {};
+      for (const [nombre, def] of Object.entries<any>(defs)) {
+        tablas[nombre.toLowerCase()] = new Set(
+          Object.keys(def?.properties || {}).map((c) => c.toLowerCase())
+        );
+      }
+    }
+    cacheColumnas = { expira: ahora + 5 * 60_000, tablas };
+  }
+  return cacheColumnas.tablas[tabla.toLowerCase()] || null;
+}
+
+async function depurar<T extends Record<string, any>>(tabla: string, payload: T): Promise<T> {
+  const columnas = await columnasDe(tabla);
+  if (!columnas || columnas.size === 0) return payload;
+  const salida: any = {};
+  for (const [k, v] of Object.entries(payload)) {
+    if (columnas.has(k.toLowerCase())) salida[k] = v;
+  }
+  return salida;
+}
+
+// ---------------------------------------------------------------------------
+// Configuración y llamadas a Evolution API
+// ---------------------------------------------------------------------------
+
+export function evolutionConfig() {
+  return {
+    url: (process.env.EVOLUTION_API_URL || "https://evo-crmesteban.duckdns.org").replace(/\/$/, ""),
+    key: (process.env.EVOLUTION_API_KEY || "").trim(),
+    instance: (process.env.EVOLUTION_INSTANCE || "personal").trim(),
+  };
+}
+
+async function evoFetch(
+  ruta: string,
+  init: RequestInit = {},
+  timeoutMs = 15000
+): Promise<Resp> {
+  const cfg = evolutionConfig();
+  if (!cfg.key) {
+    return { status: 0, ok: false, json: null, texto: "Falta EVOLUTION_API_KEY en el servidor." };
+  }
+  const controlador = new AbortController();
+  const timer = setTimeout(() => controlador.abort(), timeoutMs);
+  try {
+    const respuesta = await fetch(`${cfg.url}${ruta}`, {
+      ...init,
+      headers: {
+        apikey: cfg.key,
+        "Content-Type": "application/json",
+        ...(init.headers as Record<string, string>),
+      },
+      signal: controlador.signal,
+    });
+    const texto = await respuesta.text();
+    let json: any = null;
+    try {
+      json = texto ? JSON.parse(texto) : null;
+    } catch {
+      json = null;
+    }
+    return { status: respuesta.status, ok: respuesta.ok, json, texto };
+  } catch (e: any) {
+    const motivo =
+      e?.name === "AbortError" ? "tiempo de espera agotado" : e?.message || "error de red";
+    return { status: 0, ok: false, json: null, texto: motivo };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Teléfonos, JIDs y @lid
+// ---------------------------------------------------------------------------
+
+function soloDigitos(v: any): string {
+  return String(v || "").replace(/\D/g, "");
+}
+
+function pareceTelefonoReal(v: any): boolean {
+  const d = soloDigitos(v);
+  if (d.length < 8 || d.length > 15) return false;
+  if (/^0{2,}/.test(d)) return false;
+  return true;
+}
+
+function normalizarTelefono(v: any): string {
+  let d = soloDigitos(v);
+  if (!d) return "";
+  if (d.length === 10 && d.startsWith("3")) d = "57" + d;
+  return "+" + d;
+}
+
+function esJidIgnorable(jid: string): boolean {
+  const j = String(jid || "").toLowerCase().trim();
+  if (!j) return true;
+  if (j === "status@broadcast") return true;
+  if (j.endsWith("@g.us")) return true;
+  if (j.endsWith("@newsletter")) return true;
+  if (j.endsWith("@broadcast")) return true;
+  return false;
+}
+
+function extraerDigitosDeJid(jid: string | null | undefined): string | null {
+  const raw = String(jid || "").trim();
+  if (!raw || esJidIgnorable(raw)) return null;
+  if (raw.toLowerCase().endsWith("@lid")) return null;
+  const parteLocal = raw.split("@")[0].split(":")[0];
+  return pareceTelefonoReal(parteLocal) ? parteLocal : null;
+}
+
+// Caché corta en memoria de @lid -> teléfono real (5 minutos)
+const cacheLidTelefono = new Map<string, { telefono: string; expira: number }>();
+// Caché en memoria de teléfono normalizado -> remoteJid real en Evolution (10 minutos)
+const cacheTelefonoAJid = new Map<string, { jid: string; expira: number }>();
+
+function recordarJidDeTelefono(telefono: string, jid: string) {
+  if (!telefono || !jid || esJidIgnorable(jid)) return;
+  cacheTelefonoAJid.set(telefono, { jid, expira: Date.now() + 10 * 60_000 });
+}
+
+async function resolverLidATelefono(lidJid: string): Promise<string | null> {
+  const clave = String(lidJid || "").trim();
+  if (!clave) return null;
+  const hit = cacheLidTelefono.get(clave);
+  if (hit && hit.expira > Date.now()) return hit.telefono;
+
+  const cfg = evolutionConfig();
+  if (!cfg.key) return null;
+  const r = await evoFetch(
+    `/chat/findContacts/${encodeURIComponent(cfg.instance)}`,
+    { method: "POST", body: JSON.stringify({ where: { id: clave } }) },
+    8000
+  );
+  const lista: any[] = Array.isArray(r.json)
+    ? r.json
+    : Array.isArray(r.json?.contacts)
+      ? r.json.contacts
+      : Array.isArray(r.json?.data)
+        ? r.json.data
+        : [];
+  for (const c of lista) {
+    const candidatos = [c?.remoteJidAlt, c?.phoneNumber, c?.number, c?.id, c?.remoteJid];
+    for (const cand of candidatos) {
+      const dig = extraerDigitosDeJid(cand) || (pareceTelefonoReal(cand) ? soloDigitos(cand) : null);
+      if (dig) {
+        const tel = normalizarTelefono(dig);
+        cacheLidTelefono.set(clave, { telefono: tel, expira: Date.now() + 5 * 60_000 });
+        return tel;
+      }
+    }
+  }
+  return null;
+}
+
+async function resolverTelefonoDeItem(
+  item: any,
+  mapaLidLocal?: Map<string, string>
+): Promise<{ telefono: string; display: string; jid: string } | null> {
+  const key = item?.key || {};
+  const remoteJid = String(key.remoteJid || item?.remoteJid || "").trim();
+  if (!remoteJid || esJidIgnorable(remoteJid)) return null;
+
+  const candidatosDirectos = [
+    key.remoteJidAlt,
+    item?.remoteJidAlt,
+    item?.senderPn,
+    item?.participantPn,
+    key.participantAlt,
+    remoteJid,
+  ];
+  for (const cand of candidatosDirectos) {
+    const dig = extraerDigitosDeJid(cand) || (typeof cand === "string" && !cand.includes("@") && pareceTelefonoReal(cand) ? soloDigitos(cand) : null);
+    if (dig) {
+      const tel = normalizarTelefono(dig);
+      recordarJidDeTelefono(tel, remoteJid);
+      return { telefono: tel, display: tel, jid: remoteJid };
+    }
+  }
+
+  if (remoteJid.toLowerCase().endsWith("@lid")) {
+    const local = mapaLidLocal?.get(remoteJid);
+    if (local) {
+      recordarJidDeTelefono(local, remoteJid);
+      return { telefono: local, display: local, jid: remoteJid };
+    }
+    const resuelto = await resolverLidATelefono(remoteJid);
+    if (resuelto) {
+      recordarJidDeTelefono(resuelto, remoteJid);
+      return { telefono: resuelto, display: resuelto, jid: remoteJid };
+    }
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Mapeo de mensajes de Evolution / Baileys
+// ---------------------------------------------------------------------------
+
+type MensajeEvoMapeado = {
+  whatsapp_message_id: string;
+  tipo: "recibido" | "enviado";
+  contenido: string;
+  tipo_contenido: "texto" | "audio" | "imagen" | "video" | "archivo";
+  hasMedia: boolean;
+  creado_en: string;
+  rawItem: any;
+};
+
+function fechaIsoDeTimestamp(ts: any): string {
+  if (ts && typeof ts === "object" && typeof ts.low === "number") {
+    ts = ts.low;
+  }
+  const n = Number(ts);
+  if (Number.isFinite(n) && n > 0) {
+    return new Date(n > 1e12 ? n : n * 1000).toISOString();
+  }
+  if (typeof ts === "string") {
+    const p = Date.parse(ts);
+    if (!Number.isNaN(p)) return new Date(p).toISOString();
+  }
+  return new Date().toISOString();
+}
+
+function desenvolverMensaje(msg: any): any {
+  let actual = msg;
+  for (let i = 0; i < 5 && actual && typeof actual === "object"; i += 1) {
+    if (actual.ephemeralMessage?.message) { actual = actual.ephemeralMessage.message; continue; }
+    if (actual.viewOnceMessage?.message) { actual = actual.viewOnceMessage.message; continue; }
+    if (actual.viewOnceMessageV2?.message) { actual = actual.viewOnceMessageV2.message; continue; }
+    if (actual.viewOnceMessageV2Extension?.message) { actual = actual.viewOnceMessageV2Extension.message; continue; }
+    if (actual.documentWithCaptionMessage?.message) { actual = actual.documentWithCaptionMessage.message; continue; }
+    if (actual.editedMessage?.message) { actual = actual.editedMessage.message; continue; }
+    break;
+  }
+  return actual;
+}
+
+function mapMensajeEvolution(item: any): MensajeEvoMapeado | null {
+  const key = item?.key;
+  if (!key?.id) return null;
+
+  const rawMsg = desenvolverMensaje(item?.message);
+  if (!rawMsg || typeof rawMsg !== "object") return null;
+
+  // Ignorar mensajes técnicos o reacciones (no son burbujas reales)
+  if (
+    rawMsg.protocolMessage ||
+    rawMsg.senderKeyDistributionMessage ||
+    rawMsg.reactionMessage ||
+    rawMsg.keepInChatMessage
+  ) {
+    return null;
+  }
+
+  let tipoContenido: MensajeEvoMapeado["tipo_contenido"] = "texto";
+  let hasMedia = false;
+  let contenido = "";
+
+  if (typeof rawMsg.conversation === "string") {
+    contenido = rawMsg.conversation;
+  } else if (rawMsg.extendedTextMessage?.text) {
+    contenido = String(rawMsg.extendedTextMessage.text);
+  } else if (rawMsg.imageMessage) {
+    tipoContenido = "imagen";
+    hasMedia = true;
+    contenido = String(rawMsg.imageMessage.caption || "").trim() || "[imagen]";
+  } else if (rawMsg.stickerMessage) {
+    tipoContenido = "imagen";
+    hasMedia = true;
+    contenido = "[imagen]";
+  } else if (rawMsg.videoMessage) {
+    tipoContenido = "video";
+    hasMedia = true;
+    contenido = String(rawMsg.videoMessage.caption || "").trim() || "[video]";
+  } else if (rawMsg.audioMessage) {
+    tipoContenido = "audio";
+    hasMedia = true;
+    contenido = "[audio]";
+  } else if (rawMsg.documentMessage) {
+    tipoContenido = "archivo";
+    hasMedia = true;
+    contenido =
+      String(rawMsg.documentMessage.caption || rawMsg.documentMessage.fileName || "").trim() ||
+      "[archivo]";
+  } else if (rawMsg.buttonsResponseMessage?.selectedDisplayText) {
+    contenido = String(rawMsg.buttonsResponseMessage.selectedDisplayText);
+  } else if (rawMsg.listResponseMessage?.title) {
+    contenido = String(rawMsg.listResponseMessage.title);
+  } else if (rawMsg.templateButtonReplyMessage?.selectedDisplayText) {
+    contenido = String(rawMsg.templateButtonReplyMessage.selectedDisplayText);
+  } else if (rawMsg.locationMessage) {
+    const loc = rawMsg.locationMessage;
+    contenido = loc.name ? `📍 ${loc.name}` : "📍 Ubicación";
+  } else if (rawMsg.contactMessage) {
+    contenido = `👤 Contacto: ${rawMsg.contactMessage.displayName || ""}`.trim();
+  } else if (rawMsg.contactsArrayMessage) {
+    contenido = "👤 Contactos compartidos";
+  }
+
+  contenido = String(contenido || "").trim();
+  if (!contenido && !hasMedia) return null;
+
+  return {
+    whatsapp_message_id: String(key.id),
+    tipo: key.fromMe === true ? "enviado" : "recibido",
+    contenido: contenido || `[${tipoContenido}]`,
+    tipo_contenido: tipoContenido,
+    hasMedia,
+    creado_en: fechaIsoDeTimestamp(item?.messageTimestamp),
+    rawItem: item,
+  };
+}
+
+function resumenParaLista(m: MensajeEvoMapeado): string {
+  if (m.tipo_contenido === "audio") return "[audio]";
+  if (m.tipo_contenido === "imagen") {
+    return m.contenido === "[imagen]" ? "[imagen]" : `📷 ${m.contenido}`;
+  }
+  if (m.tipo_contenido === "video") {
+    return m.contenido === "[video]" ? "[video]" : `🎥 ${m.contenido}`;
+  }
+  return m.contenido;
+}
+
+// ---------------------------------------------------------------------------
+// Descarga de adjunto directo desde Evolution → Supabase Storage
+// ---------------------------------------------------------------------------
+
+async function descargarYSubirMediaEvolution(
+  item: any,
+  tipoContenido: MensajeEvoMapeado["tipo_contenido"]
+): Promise<string | null> {
+  const cfg = evolutionConfig();
+  if (!cfg.key || !item?.key?.id) return null;
+
+  const r = await evoFetch(
+    `/chat/getBase64FromMediaMessage/${encodeURIComponent(cfg.instance)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        message: { key: item.key, message: item.message },
+        convertToMp4: false,
+      }),
+    },
+    20_000
+  );
+
+  if (!r.ok || !r.json) return null;
+  const rawBase64 = String(r.json?.base64 || "");
+  if (!rawBase64) return null;
+
+  let mime = String(r.json?.mimetype || "").split(";")[0].trim().toLowerCase();
+  let puro = rawBase64;
+  const mDataUri = /^data:([^;]+);base64,(.+)$/i.exec(rawBase64);
+  if (mDataUri) {
+    if (!mime) mime = mDataUri[1].toLowerCase();
+    puro = mDataUri[2];
+  }
+  if (!mime) {
+    mime =
+      tipoContenido === "audio" ? "audio/ogg"
+      : tipoContenido === "imagen" ? "image/jpeg"
+      : tipoContenido === "video" ? "video/mp4"
+      : "application/octet-stream";
+  }
+
+  let bytes: Buffer;
+  try {
+    bytes = Buffer.from(puro, "base64");
+  } catch {
+    return null;
+  }
+  if (!bytes.length || bytes.length > 12 * 1024 * 1024) return null;
+
+  const url = await subirMediaAStorage(
+    new Uint8Array(bytes),
+    mime,
+    nombreBaseDeTipo(tipoContenido)
+  );
+  if (url) return url;
+
+  // Plan B si Storage falló temporalmente y el archivo es pequeño
+  if (bytes.length <= 1_500_000) {
+    return `data:${mime};base64,${bytes.toString("base64")}`;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Estado de conexión en config_general
+// ---------------------------------------------------------------------------
+
+let ultimoEstadoCache: { estado: string; en: number } | null = null;
+let ultimaConsultaEstado = 0;
+
+export async function registrarEstadoEvolution(
+  estadoRaw: unknown,
+  forzar = false
+): Promise<string | null> {
+  const estado = String(estadoRaw || "").trim().toLowerCase();
+  if (!estado) return null;
+
+  const ahoraMs = Date.now();
+  if (
+    !forzar &&
+    ultimoEstadoCache &&
+    ultimoEstadoCache.estado === estado &&
+    ahoraMs - ultimoEstadoCache.en < 5 * 60_000
+  ) {
+    return estado;
+  }
+
+  const ahora = new Date(ahoraMs).toISOString();
+  const resp = await sbFetch("/config_general?on_conflict=clave", {
+    method: "POST",
+    headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify([
+      {
+        clave: "evolution_personal_estado",
+        valor: estado,
+        descripcion: "Último estado de conexión de WhatsApp Personal (Evolution)",
+        actualizado_en: ahora,
+      },
+      {
+        clave: "evolution_personal_actualizado_en",
+        valor: ahora,
+        descripcion: "Última verificación del estado de Evolution",
+        actualizado_en: ahora,
+      },
+    ]),
+  });
+  if (resp.ok) {
+    ultimoEstadoCache = { estado, en: ahoraMs };
+  }
+  return estado;
+}
+
+export async function consultarEstadoEvolution(): Promise<{
+  conectado: boolean;
+  estado: string | null;
+  error: string | null;
+}> {
+  const cfg = evolutionConfig();
+  if (!cfg.key) {
+    return { conectado: false, estado: null, error: "Falta EVOLUTION_API_KEY en Vercel" };
+  }
+  ultimaConsultaEstado = Date.now();
+  const r = await evoFetch(`/instance/connectionState/${encodeURIComponent(cfg.instance)}`, {}, 8000);
+  if (!r.ok) {
+    return { conectado: false, estado: null, error: `HTTP ${r.status}: ${r.texto.slice(0, 120)}` };
+  }
+  const estado = String(r.json?.instance?.state || r.json?.state || "").toLowerCase() || null;
+  if (estado) {
+    void registrarEstadoEvolution(estado);
+  }
+  return {
+    conectado: estado === "open",
+    estado,
+    error: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Cliente y conversación unificada en Supabase
+// ---------------------------------------------------------------------------
+
+type ConvSb = {
+  id: string;
+  cliente_id: string | null;
+  numero_whatsapp: string | null;
+  fuente: string | null;
+  ultimo_mensaje: string | null;
+  ultimo_mensaje_en: string | null;
+  ultimo_entrante_en?: string | null;
+  no_leidos: number | null;
+  ultimo_leido_en: string | null;
+};
+
+async function asegurarClienteYConversacion(opts: {
+  telefono: string;
+  display: string;
+  pushName: string | null;
+  fotoUrl: string | null;
+  esEntrante: boolean;
+  resumen: string;
+  fechaIso: string;
+}): Promise<ConvSb | null> {
+  // 1) Buscar o crear cliente por teléfono
+  let clienteId: string | null = null;
+  let clienteExistente: any = null;
+  const busq = await sbFetch(
+    `/clientes?telefono=eq.${encodeURIComponent(opts.telefono)}&select=id,nombre,nombre_manual,foto_url&limit=1`
+  );
+  if (busq.ok && Array.isArray(busq.json) && busq.json.length > 0) {
+    clienteExistente = busq.json[0];
+    clienteId = clienteExistente.id;
+  }
+
+  if (!clienteId) {
+    const nombreInicial =
+      opts.esEntrante && opts.pushName && opts.pushName.trim()
+        ? opts.pushName.trim()
+        : "Cliente WhatsApp";
+    const nuevoCli = await depurar("clientes", {
+      telefono: opts.telefono,
+      telefono_display: opts.display,
+      nombre: nombreInicial,
+      foto_url: opts.fotoUrl,
+      estado: "nuevo_lead",
+    });
+    const creacion = await sbFetch("/clientes", {
+      method: "POST",
+      headers: { Prefer: "return=representation" },
+      body: JSON.stringify([nuevoCli]),
+    });
+    if (creacion.ok && Array.isArray(creacion.json) && creacion.json.length > 0) {
+      clienteId = creacion.json[0].id;
+    } else {
+      // Carrera con Chatwoot/otro evento
+      const rebusq = await sbFetch(
+        `/clientes?telefono=eq.${encodeURIComponent(opts.telefono)}&select=id&limit=1`
+      );
+      if (rebusq.ok && Array.isArray(rebusq.json) && rebusq.json.length > 0) {
+        clienteId = rebusq.json[0].id;
+      }
+    }
+  } else if (opts.esEntrante) {
+    const cambios: Record<string, any> = {};
+    const nombreActual = String(clienteExistente?.nombre || "").trim();
+    const tieneManual = Boolean(String(clienteExistente?.nombre_manual || "").trim());
+    if (
+      !tieneManual &&
+      opts.pushName &&
+      opts.pushName.trim() &&
+      (!nombreActual || nombreActual === "Cliente WhatsApp")
+    ) {
+      cambios.nombre = opts.pushName.trim();
+    }
+    if (opts.fotoUrl && !clienteExistente?.foto_url) {
+      cambios.foto_url = opts.fotoUrl;
+    }
+    if (Object.keys(cambios).length > 0) {
+      cambios.actualizado_en = new Date().toISOString();
+      await sbFetch(`/clientes?id=eq.${clienteId}`, {
+        method: "PATCH",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify(await depurar("clientes", cambios)),
+      });
+    }
+  }
+
+  if (!clienteId) return null;
+
+  // 2) Buscar conversación unificada del cliente (prioriza fuente='evolution')
+  const rConv = await sbFetch(
+    `/conversaciones?cliente_id=eq.${encodeURIComponent(clienteId)}&select=id,cliente_id,numero_whatsapp,fuente,ultimo_mensaje,ultimo_mensaje_en,ultimo_entrante_en,no_leidos,ultimo_leido_en&order=ultimo_mensaje_en.desc.nullslast`
+  );
+  const filas: ConvSb[] = rConv.ok && Array.isArray(rConv.json) ? rConv.json : [];
+  let conv = filas.find((f) => f.fuente === "evolution") || filas[0] || null;
+
+  if (!conv) {
+    const nuevaConv = await depurar("conversaciones", {
+      cliente_id: clienteId,
+      numero_whatsapp: opts.telefono,
+      fuente: "evolution",
+      ultimo_mensaje: opts.resumen,
+      ultimo_mensaje_en: opts.fechaIso,
+      ...(opts.esEntrante ? { ultimo_entrante_en: opts.fechaIso } : {}),
+      actualizado_en: new Date().toISOString(),
+    });
+    const insConv = await sbFetch("/conversaciones", {
+      method: "POST",
+      headers: { Prefer: "return=representation" },
+      body: JSON.stringify([nuevaConv]),
+    });
+    if (insConv.ok && Array.isArray(insConv.json) && insConv.json.length > 0) {
+      return insConv.json[0] as ConvSb;
+    }
+    const rRe = await sbFetch(
+      `/conversaciones?cliente_id=eq.${encodeURIComponent(clienteId)}&select=id,cliente_id,numero_whatsapp,fuente,ultimo_mensaje,ultimo_mensaje_en,ultimo_entrante_en,no_leidos,ultimo_leido_en&limit=1`
+    );
+    return rRe.ok && Array.isArray(rRe.json) && rRe.json.length > 0 ? (rRe.json[0] as ConvSb) : null;
+  }
+
+  // Actualizar resumen solo si este mensaje es más reciente (o completa ultimo_entrante_en)
+  const tsActual = Date.parse(conv.ultimo_mensaje_en || "1970-01-01T00:00:00Z") || 0;
+  const tsNuevo = Date.parse(opts.fechaIso) || 0;
+  const esMasReciente = tsNuevo >= tsActual - 3000;
+  const tsEntranteActual = Date.parse(conv.ultimo_entrante_en || "1970-01-01T00:00:00Z") || 0;
+  const actualizarEntrante = opts.esEntrante && tsNuevo > tsEntranteActual;
+
+  const cambiosConv: Record<string, any> = {};
+  if (esMasReciente && (conv.ultimo_mensaje !== opts.resumen || conv.ultimo_mensaje_en !== opts.fechaIso)) {
+    cambiosConv.ultimo_mensaje = opts.resumen;
+    cambiosConv.ultimo_mensaje_en = opts.fechaIso;
+  }
+  if (actualizarEntrante) {
+    cambiosConv.ultimo_entrante_en = opts.fechaIso;
+  }
+  if (Object.keys(cambiosConv).length > 0) {
+    cambiosConv.actualizado_en = new Date().toISOString();
+    await sbFetch(`/conversaciones?id=eq.${conv.id}`, {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify(await depurar("conversaciones", cambiosConv)),
+    });
+  }
+
+  return conv;
+}
+
+// ---------------------------------------------------------------------------
+// Deduplicación e inserción de mensajes
+// ---------------------------------------------------------------------------
+
+const MARCADORES = new Set(["", "[audio]", "[imagen]", "[video]", "[archivo]", "[nota_de_voz]", "[sticker]"]);
+
+function esMarcador(v: string | null | undefined): boolean {
+  return MARCADORES.has(String(v || "").trim().toLowerCase());
+}
+
+type MsgSbExistente = {
+  id: string;
+  whatsapp_message_id: string | null;
+  tipo: string | null;
+  tipo_contenido: string | null;
+  contenido: string | null;
+  url_archivo: string | null;
+  creado_en: string;
+};
+
+function coincideHuella(m: MensajeEvoMapeado, ex: MsgSbExistente): boolean {
+  if ((ex.tipo || "") !== m.tipo) return false;
+  if ((ex.tipo_contenido || "texto") !== m.tipo_contenido) return false;
+  const tA = Date.parse(m.creado_en);
+  const tB = Date.parse(ex.creado_en);
+  const dif = Math.abs(tA - tB);
+  if (Number.isNaN(tA) || Number.isNaN(tB) || dif > 90_000) return false;
+  const cA = m.contenido.trim();
+  const cB = String(ex.contenido || "").trim();
+  if (cA === cB) return true;
+  return m.tipo_contenido !== "texto" && dif <= 30_000 && (esMarcador(cA) || esMarcador(cB));
+}
+
+async function sincronizarMensajesDeConv(
+  conv: ConvSb,
+  mapeados: MensajeEvoMapeado[],
+  res: ResultadoSyncEvo
+): Promise<void> {
+  if (mapeados.length === 0) return;
+
+  const ordenados = [...mapeados].sort((a, b) => Date.parse(a.creado_en) - Date.parse(b.creado_en));
+  const tMin = Math.min(...ordenados.map((m) => Date.parse(m.creado_en)));
+  const desde = new Date((Number.isFinite(tMin) ? tMin : Date.now()) - 5 * 60_000).toISOString();
+  const waIds = ordenados.map((m) => m.whatsapp_message_id);
+
+  const colsMsg = await columnasDe("mensajes");
+  const tieneColWaId = !colsMsg || colsMsg.has("whatsapp_message_id");
+  const sel = tieneColWaId
+    ? "id,whatsapp_message_id,tipo,tipo_contenido,contenido,creado_en"
+    : "id,tipo,tipo_contenido,contenido,creado_en";
+
+  const [rVentana, rUrls, rPorId] = await Promise.all([
+    sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&creado_en=gte.${encodeURIComponent(desde)}&select=${sel}&order=creado_en.asc&limit=300`),
+    sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&creado_en=gte.${encodeURIComponent(desde)}&url_archivo=not.like.data:*&select=id,url_archivo&limit=300`),
+    tieneColWaId && waIds.length > 0
+      ? sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&whatsapp_message_id=in.(${waIds.map((x) => encodeURIComponent(x)).join(",")})&select=${sel}`)
+      : Promise.resolve({ ok: true, status: 200, json: [], texto: "" } as Resp),
+  ]);
+
+  const mapaUrls = new Map<string, string>();
+  for (const u of Array.isArray(rUrls.json) ? rUrls.json : []) {
+    if (u?.id && u?.url_archivo) mapaUrls.set(String(u.id), String(u.url_archivo));
+  }
+
+  const porIdExistente = new Map<string, MsgSbExistente>();
+  for (const lista of [rVentana.json, rPorId.json]) {
+    for (const row of Array.isArray(lista) ? lista : []) {
+      if (!row?.id || porIdExistente.has(String(row.id))) continue;
+      porIdExistente.set(String(row.id), {
+        whatsapp_message_id: null,
+        ...row,
+        url_archivo: mapaUrls.get(String(row.id)) ?? null,
+      });
+    }
+  }
+  const existentes = Array.from(porIdExistente.values());
+
+  let huboEntranteNuevo = false;
+
+  for (const m of ordenados) {
+    const porWaId = existentes.find((e) => e.whatsapp_message_id && e.whatsapp_message_id === m.whatsapp_message_id);
+    if (porWaId) {
+      // Si faltaba el adjunto o tenía solo marcador y ahora trae pie, completar.
+      const cambios: Record<string, any> = {};
+      if (m.hasMedia && !porWaId.url_archivo) {
+        const url = await descargarYSubirMediaEvolution(m.rawItem, m.tipo_contenido);
+        if (url) cambios.url_archivo = url;
+      }
+      if (!esMarcador(m.contenido) && esMarcador(porWaId.contenido)) {
+        cambios.contenido = m.contenido;
+      }
+      if (Object.keys(cambios).length > 0) {
+        const patch = await sbFetch(`/mensajes?id=eq.${porWaId.id}`, {
+          method: "PATCH",
+          headers: { Prefer: "return=minimal" },
+          body: JSON.stringify(await depurar("mensajes", cambios)),
+        });
+        if (patch.ok) res.mensajes_actualizados += 1;
+      }
+      continue;
+    }
+
+    const gemelo = existentes.find((e) => coincideHuella(m, e));
+    if (gemelo) {
+      const cambios: Record<string, any> = {};
+      if (tieneColWaId && !gemelo.whatsapp_message_id) {
+        cambios.whatsapp_message_id = m.whatsapp_message_id;
+      }
+      if (!esMarcador(m.contenido) && esMarcador(gemelo.contenido)) {
+        cambios.contenido = m.contenido;
+      }
+      if (m.hasMedia && !gemelo.url_archivo) {
+        const url = await descargarYSubirMediaEvolution(m.rawItem, m.tipo_contenido);
+        if (url) cambios.url_archivo = url;
+      }
+      if (Object.keys(cambios).length > 0) {
+        const patch = await sbFetch(`/mensajes?id=eq.${gemelo.id}`, {
+          method: "PATCH",
+          headers: { Prefer: "return=minimal" },
+          body: JSON.stringify(await depurar("mensajes", cambios)),
+        });
+        if (patch.ok) {
+          if (cambios.whatsapp_message_id) res.mensajes_vinculados += 1;
+          else res.mensajes_actualizados += 1;
+        }
+      }
+      continue;
+    }
+
+    let urlArchivo: string | null = null;
+    if (m.hasMedia) {
+      urlArchivo = await descargarYSubirMediaEvolution(m.rawItem, m.tipo_contenido);
+    }
+
+    const fila = await depurar("mensajes", {
+      conversacion_id: conv.id,
+      tipo: m.tipo,
+      contenido: m.contenido,
+      tipo_contenido: m.tipo_contenido,
+      url_archivo: urlArchivo,
+      creado_en: m.creado_en,
+      ...(tieneColWaId ? { whatsapp_message_id: m.whatsapp_message_id } : {}),
+    });
+
+    const ins = await sbFetch("/mensajes", {
+      method: "POST",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify([fila]),
+    });
+
+    if (ins.ok) {
+      res.mensajes_nuevos += 1;
+      if (m.tipo === "recibido") huboEntranteNuevo = true;
+      existentes.push({
+        id: `nuevo-${m.whatsapp_message_id}`,
+        whatsapp_message_id: m.whatsapp_message_id,
+        tipo: m.tipo,
+        tipo_contenido: m.tipo_contenido,
+        contenido: m.contenido,
+        url_archivo: urlArchivo,
+        creado_en: m.creado_en,
+      });
+    } else if (ins.status === 409 || /duplicate key|23505/i.test(ins.texto || "")) {
+      // Ya insertado en paralelo por otra carrera: no es error.
+    } else {
+      res.errores.push(`mensaje ${m.whatsapp_message_id}: (${ins.status}) ${ins.texto.slice(0, 140)}`);
+    }
+  }
+
+  if (huboEntranteNuevo) {
+    await sbFetch("/rpc/sincronizar_no_leidos", {
+      method: "POST",
+      headers: { Prefer: "return=minimal" },
+      body: "{}",
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API pública 1: Webhook directo de Evolution
+// ---------------------------------------------------------------------------
+
+export type ResultadoSyncEvo = {
+  ok: boolean;
+  evento?: string;
+  estado_conexion?: string | null;
+  conversaciones_recorridas: number;
+  mensajes_nuevos: number;
+  mensajes_actualizados: number;
+  mensajes_vinculados: number;
+  errores: string[];
+  actividad_maxima_ms: number;
+  pendientes: number;
+  tardo_ms: number;
+};
+
+function nuevoResultadoEvo(): ResultadoSyncEvo {
+  return {
+    ok: true,
+    conversaciones_recorridas: 0,
+    mensajes_nuevos: 0,
+    mensajes_actualizados: 0,
+    mensajes_vinculados: 0,
+    errores: [],
+    actividad_maxima_ms: 0,
+    pendientes: 0,
+    tardo_ms: 0,
+  };
+}
+
+export async function procesarWebhookEvolution(body: any): Promise<ResultadoSyncEvo> {
+  const inicio = Date.now();
+  const res = nuevoResultadoEvo();
+  try {
+    if (!body || typeof body !== "object") {
+      res.tardo_ms = Date.now() - inicio;
+      return res;
+    }
+
+    const evento = String(body.event || "").trim();
+    const eventoNorm = evento.toLowerCase().replace(/_/g, ".");
+    res.evento = eventoNorm || "desconocido";
+
+    const cfg = evolutionConfig();
+    if (body.instance && String(body.instance).trim() !== cfg.instance) {
+      // Otra instancia en el mismo Evolution: ignorar sin error.
+      res.tardo_ms = Date.now() - inicio;
+      return res;
+    }
+
+    if (eventoNorm === "connection.update") {
+      const estado = body?.data?.state ?? body?.state ?? null;
+      if (estado) {
+        res.estado_conexion = await registrarEstadoEvolution(estado, true);
+      }
+      res.tardo_ms = Date.now() - inicio;
+      return res;
+    }
+
+    if (eventoNorm === "messages.upsert" || eventoNorm === "send.message") {
+      const itemsRaw = Array.isArray(body.data)
+        ? body.data
+        : Array.isArray(body.data?.messages)
+          ? body.data.messages
+          : body.data
+            ? [body.data]
+            : [];
+
+      // Agrupar por teléfono resuelto (normalmente llega 1 mensaje)
+      const porTelefono = new Map<
+        string,
+        {
+          telefono: string;
+          display: string;
+          pushName: string | null;
+          esEntrante: boolean;
+          mensajes: MensajeEvoMapeado[];
+        }
+      >();
+
+      for (const item of itemsRaw) {
+        const mapeado = mapMensajeEvolution(item);
+        if (!mapeado) continue;
+        const infoTel = await resolverTelefonoDeItem(item);
+        if (!infoTel) continue;
+
+        const ts = Date.parse(mapeado.creado_en) || 0;
+        res.actividad_maxima_ms = Math.max(res.actividad_maxima_ms, ts);
+
+        const actual = porTelefono.get(infoTel.telefono);
+        const pushName = item?.pushName ? String(item.pushName) : null;
+        if (!actual) {
+          porTelefono.set(infoTel.telefono, {
+            telefono: infoTel.telefono,
+            display: infoTel.display,
+            pushName: mapeado.tipo === "recibido" ? pushName : null,
+            esEntrante: mapeado.tipo === "recibido",
+            mensajes: [mapeado],
+          });
+        } else {
+          actual.mensajes.push(mapeado);
+          if (mapeado.tipo === "recibido") {
+            actual.esEntrante = true;
+            if (!actual.pushName && pushName) actual.pushName = pushName;
+          }
+        }
+      }
+
+      for (const grupo of Array.from(porTelefono.values())) {
+        res.conversaciones_recorridas += 1;
+        const ordenados = [...grupo.mensajes].sort(
+          (a, b) => Date.parse(a.creado_en) - Date.parse(b.creado_en)
+        );
+        const ultimo = ordenados[ordenados.length - 1];
+        const conv = await asegurarClienteYConversacion({
+          telefono: grupo.telefono,
+          display: grupo.display,
+          pushName: grupo.pushName,
+          fotoUrl: null,
+          esEntrante: grupo.esEntrante,
+          resumen: resumenParaLista(ultimo),
+          fechaIso: ultimo.creado_en,
+        });
+        if (!conv) {
+          res.errores.push(`No se pudo garantizar la conversación para ${grupo.telefono}`);
+          continue;
+        }
+        await sincronizarMensajesDeConv(conv, ordenados, res);
+      }
+    }
+  } catch (e: any) {
+    res.errores.push(e?.message || "error inesperado en webhook Evolution");
+  }
+
+  res.tardo_ms = Date.now() - inicio;
+  res.ok = res.errores.length === 0;
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// API pública 2: Reconciliación directa Evolution → Supabase (red de seguridad)
+// ---------------------------------------------------------------------------
+
+// Caché corta en memoria para chats ya limpios en sondeo rápido (10 min, se invalida si avanza timestamp)
+const cacheChatsLimpiosEvo = new Map<string, { actMs: number; expira: number }>();
+
+function extraerListaChatsEvo(json: any): any[] {
+  if (Array.isArray(json)) return json;
+  const cands = [json?.chats, json?.records, json?.data, json?.payload];
+  for (const c of cands) if (Array.isArray(c)) return c;
+  return [];
+}
+
+function extraerListaMensajesEvo(json: any): any[] {
+  if (Array.isArray(json)) return json;
+  const cands = [json?.messages?.records, json?.messages, json?.records, json?.data, json?.payload];
+  for (const c of cands) if (Array.isArray(c)) return c;
+  return [];
+}
+
+function timestampDeChatEvo(chat: any): number {
+  const candidatos = [
+    chat?.conversationTimestamp,
+    chat?.lastMessage?.messageTimestamp,
+    chat?.updatedAt,
+  ];
+  for (const c of candidatos) {
+    if (!c) continue;
+    const ms = Date.parse(fechaIsoDeTimestamp(c));
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return 0;
+}
+
+async function traerMensajesChatEvo(remoteJid: string, limit = 30): Promise<any[]> {
+  const cfg = evolutionConfig();
+  const r = await evoFetch(
+    `/chat/findMessages/${encodeURIComponent(cfg.instance)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        where: { key: { remoteJid } },
+        page: 1,
+        offset: limit,
+      }),
+    },
+    12_000
+  );
+  if (!r.ok) return [];
+  return extraerListaMensajesEvo(r.json);
+}
+
+export async function sincronizarEvolutionDirecto(opciones: {
+  rapido?: boolean;
+  completa?: boolean;
+  telefono?: string;
+  jid?: string;
+  presupuestoSeg?: number;
+} = {}): Promise<ResultadoSyncEvo> {
+  const inicio = Date.now();
+  const presupuestoMs = Math.max(3, Math.min(25, Number(opciones.presupuestoSeg) || 7)) * 1000;
+  const deadline = inicio + presupuestoMs;
+  const res = nuevoResultadoEvo();
+  const cfg = evolutionConfig();
+
+  try {
+    if (!cfg.key) {
+      res.ok = false;
+      res.errores.push("Falta EVOLUTION_API_KEY en el servidor.");
+      res.tardo_ms = Date.now() - inicio;
+      return res;
+    }
+
+    // 1) Estado en vivo de la instancia personal (evitamos consultarlo en el
+    //    sondeo de chat abierto cada 2,5 s; en modo rápido basta cada 30 s)
+    const esChatPuntual = Boolean(opciones.jid || opciones.telefono);
+    if (!esChatPuntual && (!opciones.rapido || Date.now() - ultimaConsultaEstado > 30_000)) {
+      const estadoInfo = await consultarEstadoEvolution();
+      res.estado_conexion = estadoInfo.estado;
+    } else if (ultimoEstadoCache) {
+      res.estado_conexion = ultimoEstadoCache.estado;
+    }
+
+    // 2) Camino puntual para un chat abierto (por teléfono o JID)
+    if (esChatPuntual) {
+      const jidsSet = new Set<string>();
+      if (opciones.jid) {
+        jidsSet.add(String(opciones.jid).trim());
+      } else if (opciones.telefono) {
+        const telNorm = normalizarTelefono(opciones.telefono);
+        const cacheado = telNorm ? cacheTelefonoAJid.get(telNorm) : null;
+        if (cacheado && cacheado.expira > Date.now()) {
+          jidsSet.add(cacheado.jid);
+        }
+        const d = soloDigitos(opciones.telefono);
+        if (d) {
+          jidsSet.add(`${d}@s.whatsapp.net`);
+        }
+      }
+      const jids = Array.from(jidsSet);
+
+      for (const jid of jids) {
+        const items = await traerMensajesChatEvo(jid, opciones.completa ? 60 : 30);
+        const mapeados: MensajeEvoMapeado[] = [];
+        let pushName: string | null = null;
+        let esEntrante = false;
+        for (const it of items) {
+          const m = mapMensajeEvolution(it);
+          if (!m) continue;
+          mapeados.push(m);
+          const ts = Date.parse(m.creado_en) || 0;
+          res.actividad_maxima_ms = Math.max(res.actividad_maxima_ms, ts);
+          if (m.tipo === "recibido") {
+            esEntrante = true;
+            if (!pushName && it?.pushName) pushName = String(it.pushName);
+          }
+        }
+        if (mapeados.length === 0) continue;
+        res.conversaciones_recorridas += 1;
+        const telInfo =
+          (await resolverTelefonoDeItem({ key: { remoteJid: jid } })) ||
+          (opciones.telefono && pareceTelefonoReal(opciones.telefono)
+            ? {
+                telefono: normalizarTelefono(opciones.telefono),
+                display: normalizarTelefono(opciones.telefono),
+                jid,
+              }
+            : null);
+        if (!telInfo) continue;
+
+        mapeados.sort((a, b) => Date.parse(a.creado_en) - Date.parse(b.creado_en));
+        const ultimo = mapeados[mapeados.length - 1];
+        const conv = await asegurarClienteYConversacion({
+          telefono: telInfo.telefono,
+          display: telInfo.display,
+          pushName,
+          fotoUrl: null,
+          esEntrante,
+          resumen: resumenParaLista(ultimo),
+          fechaIso: ultimo.creado_en,
+        });
+        if (conv) {
+          await sincronizarMensajesDeConv(conv, mapeados, res);
+        }
+      }
+      res.tardo_ms = Date.now() - inicio;
+      res.ok = res.errores.length === 0;
+      return res;
+    }
+
+    // 3) Listado general de chats en Evolution (POST en v2, GET respaldo en v1)
+    let rChats = await evoFetch(
+      `/chat/findChats/${encodeURIComponent(cfg.instance)}`,
+      { method: "POST", body: JSON.stringify({}) },
+      12_000
+    );
+    if (!rChats.ok && (rChats.status === 404 || rChats.status === 405)) {
+      rChats = await evoFetch(`/chat/findChats/${encodeURIComponent(cfg.instance)}`, {}, 12_000);
+    }
+    if (!rChats.ok) {
+      res.ok = false;
+      res.errores.push(`Evolution findChats (${rChats.status}): ${rChats.texto.slice(0, 140)}`);
+      res.tardo_ms = Date.now() - inicio;
+      return res;
+    }
+
+    const chatsRaw = extraerListaChatsEvo(rChats.json)
+      .filter((c) => {
+        const jid = String(c?.remoteJid || c?.id || "");
+        return jid && !esJidIgnorable(jid);
+      })
+      .sort((a, b) => timestampDeChatEvo(b) - timestampDeChatEvo(a));
+
+    const topeChats = opciones.rapido ? 60 : 120;
+    const chats = chatsRaw.slice(0, topeChats);
+    res.conversaciones_recorridas = chats.length;
+
+    // Cargar mapa rápido de conversaciones en Supabase (1 sola consulta)
+    const rSb = await sbFetch(
+      `/conversaciones?select=id,cliente_id,numero_whatsapp,fuente,ultimo_mensaje,ultimo_mensaje_en,ultimo_entrante_en,no_leidos,ultimo_leido_en&order=ultimo_mensaje_en.desc.nullslast&limit=1000`
+    );
+    const mapaPorTelefono = new Map<string, ConvSb>();
+    for (const row of Array.isArray(rSb.json) ? rSb.json : []) {
+      const tel = normalizarTelefono(row?.numero_whatsapp);
+      if (!tel) continue;
+      const previo = mapaPorTelefono.get(tel);
+      if (!previo || row.fuente === "evolution") {
+        mapaPorTelefono.set(tel, row as ConvSb);
+      }
+    }
+
+    const aProcesar: Array<{ chat: any; jid: string; tel: string; actMs: number; conv: ConvSb | null }> = [];
+    const ahora = Date.now();
+    let lidConsultas = 0;
+    for (const c of chats) {
+      const jid = String(c?.remoteJid || c?.id || "").trim();
+      let dig =
+        extraerDigitosDeJid(jid) ||
+        extraerDigitosDeJid(c?.remoteJidAlt) ||
+        extraerDigitosDeJid(c?.lastMessage?.key?.remoteJidAlt) ||
+        extraerDigitosDeJid(c?.lastMessage?.senderPn);
+      if (!dig && jid.toLowerCase().endsWith("@lid")) {
+        const hit = cacheLidTelefono.get(jid);
+        if (hit && hit.expira > ahora) {
+          dig = soloDigitos(hit.telefono);
+        } else if (lidConsultas < 3 && Date.now() < deadline) {
+          lidConsultas += 1;
+          const lidTel = await resolverLidATelefono(jid);
+          if (lidTel) dig = soloDigitos(lidTel);
+        }
+      }
+      if (!dig) continue;
+      const tel = normalizarTelefono(dig);
+      recordarJidDeTelefono(tel, jid);
+      const actMs = timestampDeChatEvo(c);
+      res.actividad_maxima_ms = Math.max(res.actividad_maxima_ms, actMs);
+
+      const conv = mapaPorTelefono.get(tel) || null;
+      const sbMs = conv?.ultimo_mensaje_en ? Date.parse(conv.ultimo_mensaje_en) || 0 : 0;
+
+      if (!opciones.completa) {
+        const limpio = cacheChatsLimpiosEvo.get(jid);
+        if (limpio && limpio.expira > ahora && actMs > 0 && actMs <= limpio.actMs) continue;
+        // Tolerancia amplia (90 s) por posible desfase de reloj entre Contabo
+        // y Vercel: si un cliente responde segundos después de enviar desde el
+        // CRM, la caché de limpios absorbe los chats realmente quietos.
+        if (conv && actMs > 0 && sbMs > 0 && actMs <= sbMs - 90_000) continue;
+      }
+
+      aProcesar.push({ chat: c, jid, tel, actMs, conv });
+    }
+
+    const maxPorPasada = opciones.rapido ? 6 : 20;
+    for (let i = 0; i < aProcesar.length; i += 1) {
+      if (i >= maxPorPasada || Date.now() >= deadline) {
+        res.pendientes = aProcesar.length - i;
+        break;
+      }
+      const { chat, jid, tel, actMs } = aProcesar[i];
+      const items = await traerMensajesChatEvo(jid, opciones.completa ? 40 : 20);
+      const mapeados: MensajeEvoMapeado[] = [];
+      let pushName: string | null = chat?.pushName || chat?.name || null;
+      let esEntrante = false;
+      for (const it of items) {
+        const m = mapMensajeEvolution(it);
+        if (!m) continue;
+        mapeados.push(m);
+        if (m.tipo === "recibido") {
+          esEntrante = true;
+          if (!pushName && it?.pushName) pushName = String(it.pushName);
+        }
+      }
+      if (mapeados.length === 0) {
+        cacheChatsLimpiosEvo.set(jid, { actMs, expira: Date.now() + 10 * 60_000 });
+        continue;
+      }
+
+      mapeados.sort((a, b) => Date.parse(a.creado_en) - Date.parse(b.creado_en));
+      const ultimo = mapeados[mapeados.length - 1];
+      const conv = await asegurarClienteYConversacion({
+        telefono: tel,
+        display: tel,
+        pushName,
+        fotoUrl: chat?.profilePicUrl || null,
+        esEntrante,
+        resumen: resumenParaLista(ultimo),
+        fechaIso: ultimo.creado_en,
+      });
+      if (!conv) continue;
+
+      const antes = res.mensajes_nuevos + res.mensajes_actualizados;
+      await sincronizarMensajesDeConv(conv, mapeados, res);
+      if (res.mensajes_nuevos + res.mensajes_actualizados === antes) {
+        cacheChatsLimpiosEvo.set(jid, { actMs, expira: Date.now() + 10 * 60_000 });
+      }
+    }
+  } catch (e: any) {
+    res.ok = false;
+    res.errores.push(e?.message || "error inesperado en sincronizarEvolutionDirecto");
+  }
+
+  res.tardo_ms = Date.now() - inicio;
+  res.ok = res.ok && res.errores.length === 0;
+  return res;
+}

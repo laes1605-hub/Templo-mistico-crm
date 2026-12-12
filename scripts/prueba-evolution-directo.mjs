@@ -1,0 +1,299 @@
+/**
+ * Prueba unitaria/integración de `src/lib/sync-evolution.ts` (con fetch simulado).
+ * Ejecución: node scripts/prueba-evolution-directo.mjs
+ */
+
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import * as esbuild from "esbuild";
+
+process.env.EVOLUTION_API_KEY = "evo-test-key";
+process.env.EVOLUTION_API_URL = "https://evo.local";
+process.env.EVOLUTION_INSTANCE = "personal";
+process.env.SUPABASE_URL = "https://sb.local";
+process.env.SUPABASE_SERVICE_ROLE_KEY = "sb-test-key";
+
+// Estado simulado en memoria
+const db = {
+  clientes: [
+    { id: "cli-1", telefono: "+573001112233", nombre: "Ana María", nombre_manual: "Ana VIP", foto_url: null },
+  ],
+  conversaciones: [
+    {
+      id: "conv-1",
+      cliente_id: "cli-1",
+      numero_whatsapp: "+573001112233",
+      fuente: "evolution",
+      ultimo_mensaje: "hola",
+      ultimo_mensaje_en: "2026-12-01T10:00:00.000Z",
+      ultimo_entrante_en: "2026-12-01T10:00:00.000Z",
+      no_leidos: 0,
+      ultimo_leido_en: "2026-12-01T10:00:00.000Z",
+    },
+  ],
+  mensajes: [
+    {
+      id: "msg-crm-1",
+      conversacion_id: "conv-1",
+      tipo: "enviado",
+      tipo_contenido: "texto",
+      contenido: "Enviado desde CRM",
+      url_archivo: null,
+      creado_en: new Date(Date.now() - 10_000).toISOString(),
+      whatsapp_message_id: null,
+    },
+  ],
+  config_general: [],
+  rpcNoLeidos: 0,
+};
+
+let evoState = "open";
+const evoChats = [
+  {
+    remoteJid: "573001112233@s.whatsapp.net",
+    conversationTimestamp: Math.floor(Date.now() / 1000) + 5,
+    pushName: "Ana",
+  },
+];
+const evoMessagesByJid = new Map([
+  [
+    "573001112233@s.whatsapp.net",
+    [
+      {
+        key: { id: "WA-RECOVER-1", remoteJid: "573001112233@s.whatsapp.net", fromMe: false },
+        message: { conversation: "Mensaje recuperado directo de Evolution" },
+        messageTimestamp: Math.floor(Date.now() / 1000) + 5,
+        pushName: "Ana",
+      },
+    ],
+  ],
+]);
+
+global.fetch = async (url, init = {}) => {
+  const u = new URL(String(url));
+  const method = (init.method || "GET").toUpperCase();
+  const body = init.body ? JSON.parse(String(init.body)) : null;
+
+  // --- Evolution API mock ---
+  if (u.origin === "https://evo.local") {
+    if (u.pathname === "/instance/connectionState/personal") {
+      return new Response(JSON.stringify({ instance: { state: evoState } }), { status: 200 });
+    }
+    if (u.pathname === "/chat/findChats/personal") {
+      return new Response(JSON.stringify(evoChats), { status: 200 });
+    }
+    if (u.pathname === "/chat/findMessages/personal") {
+      const jid = body?.where?.key?.remoteJid;
+      return new Response(JSON.stringify({ messages: { records: evoMessagesByJid.get(jid) || [] } }), { status: 200 });
+    }
+    return new Response("{}", { status: 404 });
+  }
+
+  // --- Supabase REST mock ---
+  if (u.origin === "https://sb.local") {
+    if (u.pathname === "/rest/v1/") {
+      return new Response(
+        JSON.stringify({
+          definitions: {
+            clientes: { properties: { id: {}, telefono: {}, telefono_display: {}, nombre: {}, nombre_manual: {}, foto_url: {}, estado: {}, actualizado_en: {} } },
+            conversaciones: { properties: { id: {}, cliente_id: {}, numero_whatsapp: {}, fuente: {}, ultimo_mensaje: {}, ultimo_mensaje_en: {}, ultimo_entrante_en: {}, no_leidos: {}, ultimo_leido_en: {}, actualizado_en: {} } },
+            mensajes: { properties: { id: {}, conversacion_id: {}, tipo: {}, tipo_contenido: {}, contenido: {}, url_archivo: {}, creado_en: {}, whatsapp_message_id: {} } },
+            config_general: { properties: { clave: {}, valor: {}, descripcion: {}, actualizado_en: {} } },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+
+    if (u.pathname === "/rest/v1/rpc/sincronizar_no_leidos") {
+      db.rpcNoLeidos += 1;
+      return new Response(null, { status: 204 });
+    }
+
+    if (u.pathname === "/rest/v1/config_general" && method === "POST") {
+      for (const row of body) {
+        const idx = db.config_general.findIndex((c) => c.clave === row.clave);
+        if (idx >= 0) db.config_general[idx] = row;
+        else db.config_general.push(row);
+      }
+      return new Response("", { status: 201 });
+    }
+
+    if (u.pathname === "/rest/v1/clientes") {
+      if (method === "GET") {
+        const tel = u.searchParams.get("telefono")?.replace(/^eq\./, "");
+        const rows = db.clientes.filter((c) => !tel || c.telefono === tel);
+        return new Response(JSON.stringify(rows), { status: 200 });
+      }
+      if (method === "POST") {
+        const row = { id: `cli-${db.clientes.length + 1}`, ...body[0] };
+        db.clientes.push(row);
+        return new Response(JSON.stringify([row]), { status: 201 });
+      }
+      if (method === "PATCH") {
+        const id = u.searchParams.get("id")?.replace(/^eq\./, "");
+        const row = db.clientes.find((c) => c.id === id);
+        if (row) Object.assign(row, body);
+        return new Response(null, { status: 204 });
+      }
+    }
+
+    if (u.pathname === "/rest/v1/conversaciones") {
+      if (method === "GET") {
+        const cid = u.searchParams.get("cliente_id")?.replace(/^eq\./, "");
+        const rows = db.conversaciones.filter((c) => !cid || c.cliente_id === cid);
+        return new Response(JSON.stringify(rows), { status: 200 });
+      }
+      if (method === "POST") {
+        const row = { id: `conv-${db.conversaciones.length + 1}`, no_leidos: 0, ultimo_leido_en: null, ...body[0] };
+        db.conversaciones.push(row);
+        return new Response(JSON.stringify([row]), { status: 201 });
+      }
+      if (method === "PATCH") {
+        const id = u.searchParams.get("id")?.replace(/^eq\./, "");
+        const row = db.conversaciones.find((c) => c.id === id);
+        if (row) Object.assign(row, body);
+        return new Response(null, { status: 204 });
+      }
+    }
+
+    if (u.pathname === "/rest/v1/mensajes") {
+      if (method === "GET") {
+        const convId = u.searchParams.get("conversacion_id")?.replace(/^eq\./, "");
+        const waIn = u.searchParams.get("whatsapp_message_id");
+        let rows = db.mensajes.filter((m) => !convId || m.conversacion_id === convId);
+        if (waIn?.startsWith("in.(")) {
+          const set = new Set(waIn.slice(4, -1).split(",").map(decodeURIComponent));
+          rows = rows.filter((m) => m.whatsapp_message_id && set.has(m.whatsapp_message_id));
+        }
+        return new Response(JSON.stringify(rows), { status: 200 });
+      }
+      if (method === "POST") {
+        for (const item of body) {
+          if (
+            item.whatsapp_message_id &&
+            db.mensajes.some((m) => m.conversacion_id === item.conversacion_id && m.whatsapp_message_id === item.whatsapp_message_id)
+          ) {
+            return new Response(JSON.stringify({ code: "23505" }), { status: 409 });
+          }
+          db.mensajes.push({ id: `msg-${db.mensajes.length + 1}`, ...item });
+        }
+        return new Response(null, { status: 201 });
+      }
+      if (method === "PATCH") {
+        const id = u.searchParams.get("id")?.replace(/^eq\./, "");
+        const row = db.mensajes.find((m) => m.id === id);
+        if (row) Object.assign(row, body);
+        return new Response(null, { status: 204 });
+      }
+    }
+  }
+
+  return new Response("not found", { status: 404 });
+};
+
+const tmpDir = mkdtempSync(join(tmpdir(), "evo-test-"));
+const outFile = join(tmpDir, "sync-evolution.mjs");
+await esbuild.build({
+  entryPoints: ["src/lib/sync-evolution.ts"],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  outfile: outFile,
+});
+const { procesarWebhookEvolution, sincronizarEvolutionDirecto } = await import(pathToFileURL(outFile).href);
+
+async function correr() {
+  // 1) Webhook: mensaje entrante normal
+  const r1 = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: { id: "WA-IN-1", remoteJid: "573001112233@s.whatsapp.net", fromMe: false },
+      message: { conversation: "Hola desde mi teléfono" },
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      pushName: "Ana",
+    },
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.mensajes_nuevos, 1);
+  assert.equal(db.rpcNoLeidos, 1);
+  console.log("✅ 1. Webhook mensaje entrante insertado y no_leidos recalculado");
+
+  // 2) Webhook repetido (mismo whatsapp_message_id) -> 0 duplicados
+  const r2 = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: { id: "WA-IN-1", remoteJid: "573001112233@s.whatsapp.net", fromMe: false },
+      message: { conversation: "Hola desde mi teléfono" },
+      messageTimestamp: Math.floor(Date.now() / 1000),
+    },
+  });
+  assert.equal(r2.mensajes_nuevos, 0);
+  console.log("✅ 2. Reintento con mismo whatsapp_message_id no duplica");
+
+  // 3) Eco del mensaje enviado desde CRM (sin waId en BD) -> vincula whatsapp_message_id sin duplicar
+  const r3 = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: { id: "WA-CRM-ECHO", remoteJid: "573001112233@s.whatsapp.net", fromMe: true },
+      message: { conversation: "Enviado desde CRM" },
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      pushName: "Mi Perfil Personal",
+    },
+  });
+  assert.equal(r3.mensajes_nuevos, 0);
+  assert.equal(r3.mensajes_vinculados, 1);
+  assert.equal(db.mensajes.find((m) => m.id === "msg-crm-1")?.whatsapp_message_id, "WA-CRM-ECHO");
+  assert.equal(db.clientes[0].nombre, "Ana María"); // nunca sobrescribe con pushName propio
+  console.log("✅ 3. Eco de mensaje enviado desde CRM vincula ID sin duplicar ni pisar nombre");
+
+  // 4) Mensaje nuevo con @lid + remoteJidAlt -> crea lead nuevo con teléfono real
+  const r4 = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: {
+        id: "WA-LID-1",
+        remoteJid: "12345678901234@lid",
+        remoteJidAlt: "573159998877@s.whatsapp.net",
+        fromMe: false,
+      },
+      message: { extendedTextMessage: { text: "Info de consulta" } },
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      pushName: "Carlos Nuevo",
+    },
+  });
+  assert.equal(r4.mensajes_nuevos, 1);
+  assert.ok(db.clientes.some((c) => c.telefono === "+573159998877" && c.nombre === "Carlos Nuevo"));
+  console.log("✅ 4. Resolución de @lid vía remoteJidAlt crea el lead con su número real");
+
+  // 5) Evento connection.update -> guarda estado en config_general
+  const r5 = await procesarWebhookEvolution({
+    event: "connection.update",
+    instance: "personal",
+    data: { state: "close" },
+  });
+  assert.equal(r5.estado_conexion, "close");
+  assert.equal(db.config_general.find((c) => c.clave === "evolution_personal_estado")?.valor, "close");
+  console.log("✅ 5. Evento connection.update guarda estado de desconexión en config_general");
+
+  // 6) Reconciliación directa contra Evolution recupera mensaje perdido sin pasar por Chatwoot
+  const r6 = await sincronizarEvolutionDirecto({ rapido: true });
+  assert.equal(r6.ok, true);
+  assert.equal(r6.mensajes_nuevos, 1);
+  assert.ok(db.mensajes.some((m) => m.whatsapp_message_id === "WA-RECOVER-1"));
+  console.log("✅ 6. Reconciliación directa (findChats + findMessages) recupera mensaje perdido");
+
+  console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
+}
+
+correr().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

@@ -20,6 +20,7 @@
 
 import { subirMediaAStorage } from "./media-storage";
 import { nombreBaseDeTipo } from "./media-ingest";
+import { chatwootAuthHeaders, chatwootConfig } from "./chatwoot";
 
 // ---------------------------------------------------------------------------
 // Configuración Supabase (mismo patrón servidor que sync-chatwoot.ts)
@@ -198,6 +199,7 @@ function extraerDigitosDeJid(jid: string | null | undefined): string | null {
   if (!raw || esJidIgnorable(raw)) return null;
   if (raw.toLowerCase().endsWith("@lid")) return null;
   const parteLocal = raw.split("@")[0].split(":")[0];
+  if (!/^\d{8,15}$/.test(parteLocal)) return null;
   return pareceTelefonoReal(parteLocal) ? parteLocal : null;
 }
 
@@ -228,7 +230,6 @@ function extraerTelefonoDeObjetoEvo(obj: any): string | null {
     obj?.key?.senderPn,
     obj?.key?.participantPn,
     obj?.remoteJid,
-    obj?.id,
   ];
   for (const cand of candidatos) {
     if (typeof cand !== "string" && typeof cand !== "number") continue;
@@ -236,17 +237,17 @@ function extraerTelefonoDeObjetoEvo(obj: any): string | null {
     if (!s || s.toLowerCase().endsWith("@lid")) continue;
     const dig =
       extraerDigitosDeJid(s) ||
-      (!s.includes("@") && pareceTelefonoReal(s) ? soloDigitos(s) : null);
+      (!s.includes("@") && /^\+?[\d\s\-()]{8,20}$/.test(s) && pareceTelefonoReal(s)
+        ? soloDigitos(s)
+        : null);
     if (dig) return normalizarTelefono(dig);
   }
   return null;
 }
 
 async function buscarTelefonoLidEnChatwoot(lidJid: string): Promise<string | null> {
-  const cwUrl = (process.env.CHATWOOT_URL || process.env.CHATWOOT_BASE_URL || "").replace(/\/$/, "");
-  const cwToken = (process.env.CHATWOOT_API_TOKEN || "").trim();
-  const cwAccount = (process.env.CHATWOOT_ACCOUNT_ID || "1").trim();
-  if (!cwUrl || !cwToken) return null;
+  const cw = chatwootConfig();
+  if (!cw.url || !cw.token) return null;
 
   const lidDigits = soloDigitos(lidJid);
   if (!lidDigits) return null;
@@ -255,8 +256,8 @@ async function buscarTelefonoLidEnChatwoot(lidJid: string): Promise<string | nul
   const t = setTimeout(() => ctrl.abort(), 3500);
   try {
     const res = await fetch(
-      `${cwUrl}/api/v1/accounts/${cwAccount}/contacts/search?q=${encodeURIComponent(lidDigits)}`,
-      { headers: { api_access_token: cwToken }, signal: ctrl.signal }
+      `${cw.url}/api/v1/accounts/${cw.accountId}/contacts/search?q=${encodeURIComponent(lidDigits)}`,
+      { headers: chatwootAuthHeaders(cw.token), signal: ctrl.signal }
     );
     if (!res.ok) return null;
     const json = await res.json().catch(() => null);
@@ -1826,19 +1827,18 @@ export async function diagnosticoEvolution() {
       contPushName = rPush.ok ? rPush.json : { status: rPush.status };
     }
 
-    const cwUrl = (process.env.CHATWOOT_URL || process.env.CHATWOOT_BASE_URL || "").replace(/\/$/, "");
-    const cwToken = (process.env.CHATWOOT_API_TOKEN || "").trim();
-    const cwAccount = (process.env.CHATWOOT_ACCOUNT_ID || "1").trim();
-    let chatwootProbe: any = { configurado: Boolean(cwUrl && cwToken) };
-    if (cwUrl && cwToken) {
+    const cw = chatwootConfig();
+    let chatwootProbe: any = { configurado: Boolean(cw.url && cw.token), token_de_entorno: cw.tokenDeEntorno };
+    if (cw.url && cw.token) {
       try {
         const q = encodeURIComponent(pushPrimerLid ? String(pushPrimerLid) : soloDigitos(primerLid));
-        const rCw = await fetch(`${cwUrl}/api/v1/accounts/${cwAccount}/contacts/search?q=${q}`, {
-          headers: { api_access_token: cwToken },
+        const rCw = await fetch(`${cw.url}/api/v1/accounts/${cw.accountId}/contacts/search?q=${q}`, {
+          headers: chatwootAuthHeaders(cw.token),
         });
         const jCw = await rCw.json().catch(() => null);
         chatwootProbe = {
           configurado: true,
+          token_de_entorno: cw.tokenDeEntorno,
           status: rCw.status,
           muestra: (Array.isArray(jCw?.payload) ? jCw.payload : []).slice(0, 5).map((c: any) => ({
             id: c?.id,
@@ -1856,11 +1856,17 @@ export async function diagnosticoEvolution() {
     const photoId = whatsappPhotoKey(
       (Array.isArray(rContRemote.json) && rContRemote.json[0]?.profilePicUrl) || rProf.json?.picture
     );
-    const resueltoAhora = await resolverLidATelefono(primerLid);
+    const [fotoSb, fotoEvo, resueltoAhora] = await Promise.all([
+      photoId ? buscarTelefonoPorFotoEnSupabase(photoId) : Promise.resolve(null),
+      photoId ? buscarTelefonoPorFotoEnEvo(photoId) : Promise.resolve(null),
+      resolverLidATelefono(primerLid),
+    ]);
 
     lidProbe = {
       lid: primerLid,
       resuelto_ahora: resueltoAhora,
+      foto_supabase: fotoSb,
+      foto_evo: fotoEvo,
       photo_key: photoId,
       chat_raw_keys: primerChatLid ? Object.keys(primerChatLid) : [],
       chat_last_message_keys: primerChatLid?.lastMessage ? Object.keys(primerChatLid.lastMessage) : [],

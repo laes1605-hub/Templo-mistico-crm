@@ -72,6 +72,8 @@ const evoMessagesByJid = new Map([
   ],
 ]);
 
+let mediaDownloadCalls = 0;
+
 global.fetch = async (url, init = {}) => {
   const u = new URL(String(url));
   const method = (init.method || "GET").toUpperCase();
@@ -82,11 +84,22 @@ global.fetch = async (url, init = {}) => {
     if (u.pathname === "/instance/connectionState/personal") {
       return new Response(JSON.stringify({ instance: { state: evoState } }), { status: 200 });
     }
+    if (u.pathname === "/webhook/find/personal") {
+      return new Response(JSON.stringify({ enabled: true, url: "https://crm.local/api/evolution/webhook" }), { status: 200 });
+    }
+    if (u.pathname === "/chat/getBase64FromMediaMessage/personal") {
+      mediaDownloadCalls += 1;
+      return new Response("Not Found", { status: 404 });
+    }
     if (u.pathname === "/chat/findChats/personal") {
       return new Response(JSON.stringify(evoChats), { status: 200 });
     }
     if (u.pathname === "/chat/findMessages/personal") {
       const jid = body?.where?.key?.remoteJid;
+      if (!jid) {
+        const todos = Array.from(evoMessagesByJid.values()).flat();
+        return new Response(JSON.stringify({ messages: { records: todos } }), { status: 200 });
+      }
       return new Response(JSON.stringify({ messages: { records: evoMessagesByJid.get(jid) || [] } }), { status: 200 });
     }
     return new Response("{}", { status: 404 });
@@ -164,10 +177,16 @@ global.fetch = async (url, init = {}) => {
       if (method === "GET") {
         const convId = u.searchParams.get("conversacion_id")?.replace(/^eq\./, "");
         const waIn = u.searchParams.get("whatsapp_message_id");
+        const urlFilter = u.searchParams.get("url_archivo");
         let rows = db.mensajes.filter((m) => !convId || m.conversacion_id === convId);
         if (waIn?.startsWith("in.(")) {
           const set = new Set(waIn.slice(4, -1).split(",").map(decodeURIComponent));
           rows = rows.filter((m) => m.whatsapp_message_id && set.has(m.whatsapp_message_id));
+        }
+        if (urlFilter === "like.data:*") {
+          rows = rows.filter((m) => typeof m.url_archivo === "string" && m.url_archivo.startsWith("data:"));
+        } else if (urlFilter === "not.like.data:*") {
+          rows = rows.filter((m) => typeof m.url_archivo !== "string" || !m.url_archivo.startsWith("data:"));
         }
         return new Response(JSON.stringify(rows), { status: 200 });
       }
@@ -204,7 +223,11 @@ await esbuild.build({
   format: "esm",
   outfile: outFile,
 });
-const { procesarWebhookEvolution, sincronizarEvolutionDirecto } = await import(pathToFileURL(outFile).href);
+const {
+  diagnosticoEvolution,
+  procesarWebhookEvolution,
+  sincronizarEvolutionDirecto,
+} = await import(pathToFileURL(outFile).href);
 
 async function correr() {
   // 1) Webhook: mensaje entrante normal
@@ -289,6 +312,37 @@ async function correr() {
   assert.equal(r6.mensajes_nuevos, 1);
   assert.ok(db.mensajes.some((m) => m.whatsapp_message_id === "WA-RECOVER-1"));
   console.log("✅ 6. Reconciliación directa (findChats + findMessages) recupera mensaje perdido");
+
+  // 7) Media vieja (>48h) ya guardada sin url_archivo NO dispara getBase64FromMediaMessage en sync
+  const hace72hIso = new Date(Date.now() - 72 * 3600_000).toISOString();
+  const hace72hSeg = Math.floor((Date.now() - 72 * 3600_000) / 1000);
+  db.mensajes.push({
+    id: "msg-old-media",
+    conversacion_id: "conv-1",
+    tipo: "recibido",
+    tipo_contenido: "imagen",
+    contenido: "[Imagen]",
+    url_archivo: null,
+    creado_en: hace72hIso,
+    whatsapp_message_id: "WA-OLD-MEDIA-1",
+  });
+  evoMessagesByJid.get("573001112233@s.whatsapp.net").push({
+    key: { id: "WA-OLD-MEDIA-1", remoteJid: "573001112233@s.whatsapp.net", fromMe: false },
+    message: { imageMessage: { mimetype: "image/jpeg" } },
+    messageTimestamp: hace72hSeg,
+  });
+  const callsAntes = mediaDownloadCalls;
+  await sincronizarEvolutionDirecto({ completa: true });
+  assert.equal(mediaDownloadCalls, callsAntes);
+  console.log("✅ 7. Sync omite getBase64FromMediaMessage para media antigua (>48h) evitando bloqueos 404");
+
+  // 8) Diagnóstico devuelve webhook, chats_top10 y mensajes_recientes_top15
+  const diag = await diagnosticoEvolution();
+  assert.equal(diag.ok, true);
+  assert.equal(diag.webhook?.enabled, true);
+  assert.ok(Array.isArray(diag.chats_top10) && diag.chats_top10.length >= 1);
+  assert.ok(Array.isArray(diag.mensajes_recientes_top15) && diag.mensajes_recientes_top15.length >= 1);
+  console.log("✅ 8. Diagnóstico Evolution devuelve webhook, chats_top10 y mensajes_recientes_top15");
 
   console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
 }

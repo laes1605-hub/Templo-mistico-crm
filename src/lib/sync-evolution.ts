@@ -420,12 +420,26 @@ function resumenParaLista(m: MensajeEvoMapeado): string {
 // Descarga de adjunto directo desde Evolution → Supabase Storage
 // ---------------------------------------------------------------------------
 
+const cacheMediaFallida = new Map<string, number>();
+
 async function descargarYSubirMediaEvolution(
   item: any,
-  tipoContenido: MensajeEvoMapeado["tipo_contenido"]
+  tipoContenido: MensajeEvoMapeado["tipo_contenido"],
+  opciones: { creadoEn?: string; maxEdadMs?: number } = {}
 ): Promise<string | null> {
   const cfg = evolutionConfig();
-  if (!cfg.key || !item?.key?.id) return null;
+  const keyId = item?.key?.id ? String(item.key.id) : "";
+  if (!cfg.key || !keyId) return null;
+
+  const exp = cacheMediaFallida.get(keyId);
+  if (exp && exp > Date.now()) return null;
+
+  if (opciones.maxEdadMs && opciones.creadoEn) {
+    const ts = Date.parse(opciones.creadoEn);
+    if (Number.isFinite(ts) && Date.now() - ts > opciones.maxEdadMs) {
+      return null;
+    }
+  }
 
   const r = await evoFetch(
     `/chat/getBase64FromMediaMessage/${encodeURIComponent(cfg.instance)}`,
@@ -436,12 +450,18 @@ async function descargarYSubirMediaEvolution(
         convertToMp4: false,
       }),
     },
-    20_000
+    12_000
   );
 
-  if (!r.ok || !r.json) return null;
+  if (!r.ok || !r.json) {
+    cacheMediaFallida.set(keyId, Date.now() + 30 * 60_000);
+    return null;
+  }
   const rawBase64 = String(r.json?.base64 || "");
-  if (!rawBase64) return null;
+  if (!rawBase64) {
+    cacheMediaFallida.set(keyId, Date.now() + 30 * 60_000);
+    return null;
+  }
 
   let mime = String(r.json?.mimetype || "").split(";")[0].trim().toLowerCase();
   let puro = rawBase64;
@@ -739,7 +759,8 @@ function coincideHuella(m: MensajeEvoMapeado, ex: MsgSbExistente): boolean {
 async function sincronizarMensajesDeConv(
   conv: ConvSb,
   mapeados: MensajeEvoMapeado[],
-  res: ResultadoSyncEvo
+  res: ResultadoSyncEvo,
+  opciones: { esWebhook?: boolean } = {}
 ): Promise<void> {
   if (mapeados.length === 0) return;
 
@@ -754,9 +775,10 @@ async function sincronizarMensajesDeConv(
     ? "id,whatsapp_message_id,tipo,tipo_contenido,contenido,creado_en"
     : "id,tipo,tipo_contenido,contenido,creado_en";
 
-  const [rVentana, rUrls, rPorId] = await Promise.all([
+  const [rVentana, rUrls, rPesados, rPorId] = await Promise.all([
     sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&creado_en=gte.${encodeURIComponent(desde)}&select=${sel}&order=creado_en.asc&limit=300`),
     sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&creado_en=gte.${encodeURIComponent(desde)}&url_archivo=not.like.data:*&select=id,url_archivo&limit=300`),
+    sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&creado_en=gte.${encodeURIComponent(desde)}&url_archivo=like.data:*&select=id&limit=300`),
     tieneColWaId && waIds.length > 0
       ? sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&whatsapp_message_id=in.(${waIds.map((x) => encodeURIComponent(x)).join(",")})&select=${sel}`)
       : Promise.resolve({ ok: true, status: 200, json: [], texto: "" } as Resp),
@@ -766,6 +788,9 @@ async function sincronizarMensajesDeConv(
   for (const u of Array.isArray(rUrls.json) ? rUrls.json : []) {
     if (u?.id && u?.url_archivo) mapaUrls.set(String(u.id), String(u.url_archivo));
   }
+  const conDataUri = new Set<string>(
+    (Array.isArray(rPesados.json) ? rPesados.json : []).map((r: any) => String(r?.id))
+  );
 
   const porIdExistente = new Map<string, MsgSbExistente>();
   for (const lista of [rVentana.json, rPorId.json]) {
@@ -774,7 +799,9 @@ async function sincronizarMensajesDeConv(
       porIdExistente.set(String(row.id), {
         whatsapp_message_id: null,
         ...row,
-        url_archivo: mapaUrls.get(String(row.id)) ?? null,
+        url_archivo:
+          mapaUrls.get(String(row.id)) ??
+          (conDataUri.has(String(row.id)) ? "data:archivo-omitido" : null),
       });
     }
   }
@@ -788,7 +815,10 @@ async function sincronizarMensajesDeConv(
       // Si faltaba el adjunto o tenía solo marcador y ahora trae pie, completar.
       const cambios: Record<string, any> = {};
       if (m.hasMedia && !porWaId.url_archivo) {
-        const url = await descargarYSubirMediaEvolution(m.rawItem, m.tipo_contenido);
+        const url = await descargarYSubirMediaEvolution(m.rawItem, m.tipo_contenido, {
+          creadoEn: m.creado_en,
+          maxEdadMs: opciones.esWebhook ? undefined : 48 * 3600_000,
+        });
         if (url) cambios.url_archivo = url;
       }
       if (!esMarcador(m.contenido) && esMarcador(porWaId.contenido)) {
@@ -815,7 +845,10 @@ async function sincronizarMensajesDeConv(
         cambios.contenido = m.contenido;
       }
       if (m.hasMedia && !gemelo.url_archivo) {
-        const url = await descargarYSubirMediaEvolution(m.rawItem, m.tipo_contenido);
+        const url = await descargarYSubirMediaEvolution(m.rawItem, m.tipo_contenido, {
+          creadoEn: m.creado_en,
+          maxEdadMs: opciones.esWebhook ? undefined : 48 * 3600_000,
+        });
         if (url) cambios.url_archivo = url;
       }
       if (Object.keys(cambios).length > 0) {
@@ -834,7 +867,10 @@ async function sincronizarMensajesDeConv(
 
     let urlArchivo: string | null = null;
     if (m.hasMedia) {
-      urlArchivo = await descargarYSubirMediaEvolution(m.rawItem, m.tipo_contenido);
+      urlArchivo = await descargarYSubirMediaEvolution(m.rawItem, m.tipo_contenido, {
+        creadoEn: m.creado_en,
+        maxEdadMs: opciones.esWebhook ? undefined : 7 * 24 * 3600_000,
+      });
     }
 
     const fila = await depurar("mensajes", {
@@ -1010,7 +1046,7 @@ export async function procesarWebhookEvolution(body: any): Promise<ResultadoSync
           res.errores.push(`No se pudo garantizar la conversación para ${grupo.telefono}`);
           continue;
         }
-        await sincronizarMensajesDeConv(conv, ordenados, res);
+        await sincronizarMensajesDeConv(conv, ordenados, res, { esWebhook: true });
       }
     }
   } catch (e: any) {
@@ -1228,7 +1264,7 @@ export async function sincronizarEvolutionDirecto(opciones: {
         const hit = cacheLidTelefono.get(jid);
         if (hit && hit.expira > ahora) {
           dig = soloDigitos(hit.telefono);
-        } else if (lidConsultas < 3 && Date.now() < deadline) {
+        } else if (lidConsultas < 8 && Date.now() < deadline) {
           lidConsultas += 1;
           const lidTel = await resolverLidATelefono(jid);
           if (lidTel) dig = soloDigitos(lidTel);
@@ -1308,3 +1344,86 @@ export async function sincronizarEvolutionDirecto(opciones: {
   res.ok = res.ok && res.errores.length === 0;
   return res;
 }
+
+// ---------------------------------------------------------------------------
+// API pública 3: Diagnóstico rápido de Evolution (webhook + chats + mensajes)
+// ---------------------------------------------------------------------------
+
+export async function diagnosticoEvolution() {
+  const cfg = evolutionConfig();
+  if (!cfg.key) {
+    return {
+      ok: false,
+      error: "Falta EVOLUTION_API_KEY en el servidor.",
+      instance: cfg.instance,
+      url: cfg.url,
+    };
+  }
+
+  const [estado, rWebhook, rChats, rMsgs] = await Promise.all([
+    consultarEstadoEvolution(),
+    evoFetch(`/webhook/find/${encodeURIComponent(cfg.instance)}`, {}, 8000),
+    evoFetch(
+      `/chat/findChats/${encodeURIComponent(cfg.instance)}`,
+      { method: "POST", body: JSON.stringify({}) },
+      10_000
+    ),
+    evoFetch(
+      `/chat/findMessages/${encodeURIComponent(cfg.instance)}`,
+      { method: "POST", body: JSON.stringify({ page: 1, offset: 15 }) },
+      10_000
+    ),
+  ]);
+
+  const chatsTop10 = extraerListaChatsEvo(rChats.json)
+    .filter((c) => {
+      const jid = String(c?.remoteJid || c?.id || "");
+      return jid && !esJidIgnorable(jid);
+    })
+    .sort((a, b) => timestampDeChatEvo(b) - timestampDeChatEvo(a))
+    .slice(0, 10)
+    .map((c) => {
+      const actMs = timestampDeChatEvo(c);
+      const last = c?.lastMessage || null;
+      const mapped = last ? mapMensajeEvolution(last) : null;
+      return {
+        remoteJid: c?.remoteJid || c?.id || null,
+        remoteJidAlt: c?.remoteJidAlt || last?.key?.remoteJidAlt || null,
+        pushName: c?.pushName || c?.name || null,
+        unreadCount: c?.unreadCount ?? null,
+        actIso: actMs > 0 ? new Date(actMs).toISOString() : null,
+        lastKeyId: last?.key?.id || null,
+        lastFromMe: last?.key?.fromMe ?? null,
+        lastPreview: mapped?.contenido?.slice(0, 80) || null,
+      };
+    });
+
+  const mensajesTop15 = extraerListaMensajesEvo(rMsgs.json)
+    .slice(0, 15)
+    .map((m) => {
+      const mapped = mapMensajeEvolution(m);
+      return {
+        keyId: m?.key?.id || null,
+        remoteJid: m?.key?.remoteJid || null,
+        remoteJidAlt: m?.key?.remoteJidAlt || null,
+        fromMe: m?.key?.fromMe ?? null,
+        pushName: m?.pushName || null,
+        creado_en: mapped?.creado_en || fechaIsoDeTimestamp(m?.messageTimestamp),
+        tipo_contenido: mapped?.tipo_contenido || null,
+        preview: mapped?.contenido?.slice(0, 80) || null,
+      };
+    });
+
+  return {
+    ok: true,
+    instance: cfg.instance,
+    url: cfg.url,
+    estado,
+    webhook: rWebhook.ok ? rWebhook.json : { status: rWebhook.status, error: rWebhook.texto.slice(0, 200) },
+    chats_total: extraerListaChatsEvo(rChats.json).length,
+    chats_top10: chatsTop10,
+    mensajes_status: rMsgs.status,
+    mensajes_recientes_top15: mensajesTop15,
+  };
+}
+

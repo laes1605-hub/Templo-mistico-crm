@@ -382,6 +382,26 @@ export default function CRMApp() {
   const [sendError, setSendError] = useState("");
   const [sendNotice, setSendNotice] = useState("");
   const [loadingChats, setLoadingChats] = useState(true);
+  const mensajesCacheRef = useRef<Map<string, any[]>>(new Map());
+  const claveCacheConv = (conv: any): string => {
+    if (!conv) return "";
+    if (typeof conv === "string") return conv;
+    const ids = Array.isArray(conv.all_conv_ids) && conv.all_conv_ids.length
+      ? conv.all_conv_ids.map((x: any) => String(x)).sort()
+      : [String(conv.id || "")];
+    return ids.filter(Boolean).join(",");
+  };
+  const guardarMensajesEnCache = (conv: any, lista: any[]) => {
+    const k = claveCacheConv(conv);
+    if (!k || !Array.isArray(lista)) return;
+    mensajesCacheRef.current.set(k, lista);
+    try {
+      const prev = JSON.parse(localStorage.getItem("tm_cache_msgs_v1") || "{}");
+      const entradas = Object.entries(prev && typeof prev === "object" ? prev : {}).filter(([key]) => key !== k);
+      entradas.unshift([k, lista.slice(-80)]);
+      localStorage.setItem("tm_cache_msgs_v1", JSON.stringify(Object.fromEntries(entradas.slice(0, 20))));
+    } catch {}
+  };
   const [filtroCanal, setFiltroCanal] = useState<"todos" | "evolution" | "meta_business">("todos");
   const [showMobileDetails, setShowMobileDetails] = useState(false);
   
@@ -509,7 +529,25 @@ export default function CRMApp() {
     // Registra las categorías Android al abrir la APK, incluso antes de que
     // llegue el primer mensaje o recordatorio.
     void initializeNotificationChannels();
-    fetchConversaciones();
+    // Hidratar al instante desde caché local (0 ms) para no mostrar la bandeja vacía ni esperar cada vez
+    try {
+      const convsLocal = JSON.parse(localStorage.getItem("tm_cache_convs_v1") || "null");
+      if (Array.isArray(convsLocal) && convsLocal.length > 0) {
+        setConversaciones(convsLocal);
+        setLoadingChats(false);
+      }
+      const msgsLocal = JSON.parse(localStorage.getItem("tm_cache_msgs_v1") || "null");
+      if (msgsLocal && typeof msgsLocal === "object") {
+        for (const [k, arr] of Object.entries(msgsLocal)) {
+          if (Array.isArray(arr)) mensajesCacheRef.current.set(k, arr);
+        }
+      }
+    } catch {}
+    // Cargar conversaciones directo primero (sin bloquear por el RPC) y unificar en segundo plano
+    fetchConversaciones(false);
+    const unificarTimer = setTimeout(() => {
+      void fetchConversaciones(true);
+    }, 4000);
     fetchPipelineEtapas();
     fetchTodosPagos();
     fetchTodosClientes();
@@ -580,6 +618,7 @@ export default function CRMApp() {
       if (refrescoTimer) clearTimeout(refrescoTimer);
       if (clientesTimer) clearTimeout(clientesTimer);
       if (ingestaTimer) clearTimeout(ingestaTimer);
+      clearTimeout(unificarTimer);
       supabase.removeChannel(convSub);
       supabase.removeChannel(cliSub);
       supabase.removeChannel(pagSub);
@@ -1146,7 +1185,13 @@ export default function CRMApp() {
     if (num) return num;
     if (esContactoLidSinTelefono(cliente, conv)) {
       const alias = String(cliente?.telefono_display || cliente?.nombre || "").trim();
-      if (alias && !alias.toLowerCase().includes("@lid") && alias !== "Cliente WhatsApp") {
+      const aliasNorm = alias.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+      if (
+        alias &&
+        !alias.toLowerCase().includes("@lid") &&
+        alias !== "Cliente WhatsApp" &&
+        !["voce", "you", "tu", "yo", "me", "sin nombre", "desconocido"].includes(aliasNorm)
+      ) {
         return `${alias} (WhatsApp)`;
       }
       return "WhatsApp (sin número visible)";
@@ -1725,9 +1770,11 @@ export default function CRMApp() {
           porId.set(clave, n);
         }
         if (!cambio) return prev;
-        return Array.from(porId.values()).sort(
+        const ordenados = Array.from(porId.values()).sort(
           (a: any, b: any) => (Date.parse(a.creado_en) || 0) - (Date.parse(b.creado_en) || 0)
         );
+        guardarMensajesEnCache(convAbierta, ordenados);
+        return ordenados;
       });
     }
   }
@@ -2179,6 +2226,9 @@ export default function CRMApp() {
         });
       } catch {}
       setConversaciones(lista);
+      try {
+        localStorage.setItem("tm_cache_convs_v1", JSON.stringify(lista.slice(0, 150)));
+      } catch {}
     }
     setLoadingChats(false);
   }
@@ -3705,6 +3755,9 @@ export default function CRMApp() {
     setTempNotas(conv.clientes?.notas_personales || "");
     setTempDetallesCaso(conv.clientes?.detalles_caso || "");
     setShowMobileDetails(false);
+    const cacheKey = claveCacheConv(conv);
+    const msgsCacheados = cacheKey ? mensajesCacheRef.current.get(cacheKey) : undefined;
+    setMensajes(msgsCacheados || []);
     fetchMensajes(conv);
     fetchPagos(conv.cliente_id);
     fetchTareasCliente(conv.cliente_id);
@@ -3741,12 +3794,19 @@ export default function CRMApp() {
   async function fetchMensajes(conv: any) {
     const convId = typeof conv === "string" ? conv : conv?.id;
     const ids = (typeof conv === "object" && conv?.all_conv_ids) ? conv.all_conv_ids : [convId];
+    const cacheKey = claveCacheConv(conv);
     const { data } = await supabase
       .from("mensajes")
       .select("id, conversacion_id, tipo, tipo_contenido, contenido, url_archivo, creado_en, chatwoot_message_id, whatsapp_message_id")
       .in("conversacion_id", ids)
       .order("creado_en", { ascending: true });
-    if (data) setMensajes(data);
+    if (data) {
+      guardarMensajesEnCache(conv, data);
+      const abiertaKey = claveCacheConv(selectedConvRef.current);
+      if (!abiertaKey || !cacheKey || abiertaKey === cacheKey) {
+        setMensajes(data);
+      }
+    }
   }
   async function fetchPagos(clienteId: string) {
     if (!clienteId) return;

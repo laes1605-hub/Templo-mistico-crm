@@ -155,13 +155,20 @@ global.fetch = async (url, init = {}) => {
       return new Response(null, { status: 204 });
     }
 
-    if (u.pathname === "/rest/v1/config_general" && method === "POST") {
-      for (const row of body) {
-        const idx = db.config_general.findIndex((c) => c.clave === row.clave);
-        if (idx >= 0) db.config_general[idx] = row;
-        else db.config_general.push(row);
+    if (u.pathname === "/rest/v1/config_general") {
+      if (method === "GET") {
+        const clave = u.searchParams.get("clave")?.replace(/^eq\./, "");
+        const rows = db.config_general.filter((c) => !clave || c.clave === clave);
+        return new Response(JSON.stringify(rows), { status: 200 });
       }
-      return new Response("", { status: 201 });
+      if (method === "POST") {
+        for (const row of body) {
+          const idx = db.config_general.findIndex((c) => c.clave === row.clave);
+          if (idx >= 0) db.config_general[idx] = row;
+          else db.config_general.push(row);
+        }
+        return new Response("", { status: 201 });
+      }
     }
 
     if (u.pathname === "/rest/v1/clientes") {

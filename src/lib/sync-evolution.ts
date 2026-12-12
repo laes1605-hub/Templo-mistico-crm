@@ -1224,6 +1224,26 @@ function nuevoResultadoEvo(): ResultadoSyncEvo {
   };
 }
 
+export async function registrarBreadcrumbWebhookEvolution(info: Record<string, any>): Promise<void> {
+  try {
+    const ahora = new Date().toISOString();
+    await sbFetch("/config_general?on_conflict=clave", {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify([
+        {
+          clave: "evolution_ultimo_webhook",
+          valor: JSON.stringify({ en: ahora, ...info }).slice(0, 2000),
+          descripcion: "Último payload recibido en /api/evolution/webhook (solo metadatos)",
+          actualizado_en: ahora,
+        },
+      ]),
+    });
+  } catch {
+    // Nunca romper el webhook por telemetría
+  }
+}
+
 export async function procesarWebhookEvolution(body: any): Promise<ResultadoSyncEvo> {
   const inicio = Date.now();
   const res = nuevoResultadoEvo();
@@ -1261,6 +1281,20 @@ export async function procesarWebhookEvolution(body: any): Promise<ResultadoSync
           : body.data
             ? [body.data]
             : [];
+
+      if (itemsRaw[0] && typeof itemsRaw[0] === "object") {
+        const primero = itemsRaw[0];
+        void registrarBreadcrumbWebhookEvolution({
+          autorizado: true,
+          evento: eventoNorm,
+          body_keys: Object.keys(body),
+          data_keys: Object.keys(primero),
+          key: primero?.key || null,
+          senderPn: primero?.senderPn || null,
+          participantPn: primero?.participantPn || null,
+          remoteJidAlt: primero?.remoteJidAlt || null,
+        });
+      }
 
       // Agrupar por teléfono resuelto (normalmente llega 1 mensaje)
       const porTelefono = new Map<
@@ -1854,12 +1888,30 @@ export async function diagnosticoEvolution() {
     webhookSanitizado.url = webhookSanitizado.url.replace(/([?&]key=)[^&]+/i, "$1***");
   }
 
+  let ultimoWebhook: any = null;
+  try {
+    const rUlt = await sbFetch(
+      `/config_general?clave=eq.evolution_ultimo_webhook&select=valor,actualizado_en&limit=1`
+    );
+    const filaUlt = rUlt.ok && Array.isArray(rUlt.json) ? rUlt.json[0] : null;
+    if (filaUlt?.valor) {
+      try {
+        ultimoWebhook = JSON.parse(String(filaUlt.valor));
+      } catch {
+        ultimoWebhook = { raw: String(filaUlt.valor) };
+      }
+    }
+  } catch {
+    ultimoWebhook = null;
+  }
+
   return {
     ok: true,
     instance: cfg.instance,
     url: cfg.url,
     evo_version: rRoot.ok ? rRoot.json?.version || rRoot.json : null,
     webhook_secret_configurado: Boolean((process.env.EVOLUTION_WEBHOOK_SECRET || "").trim()),
+    ultimo_webhook_recibido: ultimoWebhook,
     estado,
     webhook: webhookSanitizado,
     chats_total: extraerListaChatsEvo(rChats.json).length,

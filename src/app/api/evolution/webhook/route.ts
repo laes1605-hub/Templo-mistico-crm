@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { evolutionConfig, procesarWebhookEvolution } from "../../../../lib/sync-evolution";
+import {
+  evolutionConfig,
+  procesarWebhookEvolution,
+  registrarBreadcrumbWebhookEvolution,
+} from "../../../../lib/sync-evolution";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -50,6 +54,13 @@ export async function GET() {
 
 export async function POST(req: Request) {
   if (!autorizado(req)) {
+    const url = new URL(req.url);
+    void registrarBreadcrumbWebhookEvolution({
+      autorizado: false,
+      tiene_query_key: url.searchParams.has("key"),
+      tiene_header_webhook: Boolean(req.headers.get("x-webhook-key")),
+      tiene_header_apikey: Boolean(req.headers.get("apikey")),
+    });
     return NextResponse.json({ ok: false, error: "no autorizado" }, { status: 401 });
   }
 

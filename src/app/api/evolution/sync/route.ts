@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { consultarEstadoEvolution, sincronizarEvolutionDirecto } from "../../../../lib/sync-evolution";
+import {
+  consultarEstadoEvolution,
+  diagnosticoEvolution,
+  sincronizarEvolutionDirecto,
+} from "../../../../lib/sync-evolution";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -13,6 +17,7 @@ export const maxDuration = 60;
  *   GET/POST /api/evolution/sync?telefono=57300...  → un chat abierto puntual
  *   GET/POST /api/evolution/sync?jid=...@s.whatsapp.net
  *   GET/POST /api/evolution/sync?estado=1           → sólo estado de conexión
+ *   GET/POST /api/evolution/sync?diagnostico=1      → webhook + top chats/mensajes
  */
 async function manejar(req: Request) {
   const url = new URL(req.url);
@@ -20,6 +25,11 @@ async function manejar(req: Request) {
   if (url.searchParams.get("estado") === "1") {
     const estado = await consultarEstadoEvolution();
     return NextResponse.json(estado, { status: 200 });
+  }
+
+  if (url.searchParams.get("diagnostico") === "1") {
+    const diag = await diagnosticoEvolution();
+    return NextResponse.json(diag, { status: diag.ok ? 200 : 500 });
   }
 
   const rapido = url.searchParams.get("rapido") === "1";

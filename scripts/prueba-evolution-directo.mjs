@@ -94,6 +94,35 @@ global.fetch = async (url, init = {}) => {
     if (u.pathname === "/chat/findChats/personal") {
       return new Response(JSON.stringify(evoChats), { status: 200 });
     }
+    if (u.pathname === "/chat/findContacts/personal") {
+      const where = body?.where || {};
+      if (!where.remoteJid && !where.id) {
+        return new Response(
+          JSON.stringify([
+            {
+              remoteJid: "573228889900@s.whatsapp.net",
+              profilePicUrl: "https://pps.whatsapp.net/v/t61.24694-24/999999999_1111111111111111_222222222222222222_n.jpg?oh=abc&oe=def",
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (where.remoteJid === "33344455566677@lid") {
+        return new Response(
+          JSON.stringify([
+            {
+              remoteJid: "33344455566677@lid",
+              profilePicUrl: "https://pps.whatsapp.net/v/t61.24694-24/999999999_1111111111111111_222222222222222222_n.jpg?oh=xyz&oe=uvw",
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (u.pathname === "/chat/fetchProfile/personal" || u.pathname === "/chat/whatsappNumbers/personal") {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
     if (u.pathname === "/chat/findMessages/personal") {
       const jid = body?.where?.key?.remoteJid;
       if (!jid) {
@@ -138,7 +167,12 @@ global.fetch = async (url, init = {}) => {
     if (u.pathname === "/rest/v1/clientes") {
       if (method === "GET") {
         const tel = u.searchParams.get("telefono")?.replace(/^eq\./, "");
-        const rows = db.clientes.filter((c) => !tel || c.telefono === tel);
+        const foto = u.searchParams.get("foto_url")?.replace(/^ilike\./, "");
+        let rows = db.clientes.filter((c) => !tel || c.telefono === tel);
+        if (foto) {
+          const needle = foto.replace(/\*/g, "").toLowerCase();
+          rows = rows.filter((c) => String(c.foto_url || "").toLowerCase().includes(needle));
+        }
         return new Response(JSON.stringify(rows), { status: 200 });
       }
       if (method === "POST") {
@@ -150,6 +184,11 @@ global.fetch = async (url, init = {}) => {
         const id = u.searchParams.get("id")?.replace(/^eq\./, "");
         const row = db.clientes.find((c) => c.id === id);
         if (row) Object.assign(row, body);
+        return new Response(null, { status: 204 });
+      }
+      if (method === "DELETE") {
+        const id = u.searchParams.get("id")?.replace(/^eq\./, "");
+        db.clientes = db.clientes.filter((c) => c.id !== id);
         return new Response(null, { status: 204 });
       }
     }
@@ -167,8 +206,12 @@ global.fetch = async (url, init = {}) => {
       }
       if (method === "PATCH") {
         const id = u.searchParams.get("id")?.replace(/^eq\./, "");
-        const row = db.conversaciones.find((c) => c.id === id);
-        if (row) Object.assign(row, body);
+        const cid = u.searchParams.get("cliente_id")?.replace(/^eq\./, "");
+        for (const row of db.conversaciones) {
+          if ((id && row.id === id) || (cid && row.cliente_id === cid)) {
+            Object.assign(row, body);
+          }
+        }
         return new Response(null, { status: 204 });
       }
     }
@@ -378,6 +421,45 @@ async function correr() {
   assert.equal(r10.ok, true);
   assert.ok(db.mensajes.some((m) => m.whatsapp_message_id === "WA-LID-SYNC-1"));
   console.log("✅ 10. Sync directo recupera mensajes de chats @lid aunque remoteJidAlt sea null");
+
+  // 11) Cuando luego llega el número real del mismo @lid, se promueve/fusiona sin duplicar
+  const r11 = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: {
+        id: "WA-LID-RESOLVED-1",
+        remoteJid: "25031220445347@lid",
+        remoteJidAlt: "573112223344@s.whatsapp.net",
+        fromMe: false,
+      },
+      message: { conversation: "Ahora sí con número real" },
+      messageTimestamp: Math.floor(Date.now() / 1000) + 30,
+      pushName: "Estban Rojas",
+    },
+  });
+  assert.equal(r11.mensajes_nuevos, 1);
+  assert.ok(db.clientes.some((c) => c.telefono === "+573112223344"));
+  assert.ok(!db.clientes.some((c) => c.telefono === "25031220445347@lid"));
+  const convEstban = db.conversaciones.find((c) => c.numero_whatsapp === "+573112223344");
+  assert.ok(convEstban);
+  assert.ok(db.mensajes.some((m) => m.conversacion_id === convEstban.id && m.whatsapp_message_id === "WA-LID-ONLY-1"));
+  console.log("✅ 11. Cuando un @lid obtiene número real se fusiona en el cliente real sin duplicar");
+
+  // 12) Cruce por ID de foto de perfil resuelve @lid a contacto @s.whatsapp.net existente
+  const r12 = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: { id: "WA-LID-PHOTO-1", remoteJid: "33344455566677@lid", fromMe: false },
+      message: { conversation: "Hola por foto de perfil" },
+      messageTimestamp: Math.floor(Date.now() / 1000) + 40,
+      pushName: "Laura Foto",
+    },
+  });
+  assert.equal(r12.mensajes_nuevos, 1);
+  assert.ok(db.clientes.some((c) => c.telefono === "+573228889900"));
+  console.log("✅ 12. Cruce por ID único de foto de perfil resuelve @lid al teléfono real");
 
   console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
 }

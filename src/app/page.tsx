@@ -1101,6 +1101,7 @@ export default function CRMApp() {
     if (raw === null || raw === undefined) return "";
     const s = String(raw).trim();
     if (!s) return "";
+    if (s.toLowerCase().includes("@lid")) return "";
     const tieneMas = s.startsWith("+");
     let digitos = s.replace(/\D/g, "");
     if (!digitos) return "";
@@ -1123,6 +1124,12 @@ export default function CRMApp() {
     return mejor;
   }
 
+  function esContactoLidSinTelefono(cliente: any, conv?: any): boolean {
+    if (getTelefonoE164(cliente, conv)) return false;
+    const vals = [cliente?.telefono, conv?.numero_whatsapp];
+    return vals.some((v) => String(v || "").toLowerCase().includes("@lid"));
+  }
+
   // Nombre visible: solo el puesto manualmente por el operador (nombre_manual).
   // "nombre" viene cargado automáticamente (WhatsApp/agenda) y NUNCA se muestra.
   // La regla vive en lib/buscador-global para que el buscador compare exactamente
@@ -1136,7 +1143,15 @@ export default function CRMApp() {
     const manual = getNombreManual(cliente);
     if (manual) return manual;
     const num = getTelefonoE164(cliente, conv);
-    return num || "Sin número";
+    if (num) return num;
+    if (esContactoLidSinTelefono(cliente, conv)) {
+      const alias = String(cliente?.telefono_display || cliente?.nombre || "").trim();
+      if (alias && !alias.toLowerCase().includes("@lid") && alias !== "Cliente WhatsApp") {
+        return `${alias} (WhatsApp)`;
+      }
+      return "WhatsApp (sin número visible)";
+    }
+    return "Sin número";
   }
 
   // La fuente meta_business es WhatsApp API/Templo. Todo lo demás corresponde
@@ -1817,9 +1832,9 @@ export default function CRMApp() {
    * Supabase Realtime se durmió en la APK.
    */
   async function sincronizarConEvolution(
-    opciones: { telefono?: string; completa?: boolean; silencioso?: boolean; rapido?: boolean; presupuesto?: number } = {}
+    opciones: { telefono?: string; jid?: string; completa?: boolean; silencioso?: boolean; rapido?: boolean; presupuesto?: number } = {}
   ) {
-    const lock = opciones.telefono
+    const lock = (opciones.telefono || opciones.jid)
       ? sincronizandoEvoChatRef
       : opciones.rapido
         ? sincronizandoEvoRapidoRef
@@ -1829,6 +1844,7 @@ export default function CRMApp() {
     try {
       const params = new URLSearchParams();
       if (opciones.telefono) params.set("telefono", opciones.telefono);
+      if (opciones.jid) params.set("jid", opciones.jid);
       if (opciones.completa) params.set("completa", "1");
       if (opciones.rapido) params.set("rapido", "1");
       params.set("presupuesto", String(opciones.presupuesto ?? 7));
@@ -1996,9 +2012,13 @@ export default function CRMApp() {
         });
       }
       const tel = getTelefonoE164(conv?.clientes, conv);
-      if (tel && !tel.startsWith("revisar")) {
+      const jidLid = !tel && String(conv?.numero_whatsapp || "").toLowerCase().includes("@lid")
+        ? String(conv.numero_whatsapp)
+        : undefined;
+      if ((tel && !tel.startsWith("revisar")) || jidLid) {
         void sincronizarConEvolution({
-          telefono: tel,
+          telefono: tel || undefined,
+          jid: jidLid,
           silencioso: true,
           rapido: true,
         });
@@ -3680,8 +3700,11 @@ export default function CRMApp() {
         void sincronizarConChatwoot({ conversacionId: idsConv, silencioso: true });
       }
       const tel = getTelefonoE164(conv?.clientes, conv);
-      if (tel && !tel.startsWith("revisar")) {
-        void sincronizarConEvolution({ telefono: tel, silencioso: true });
+      const jidLid = !tel && String(conv?.numero_whatsapp || "").toLowerCase().includes("@lid")
+        ? String(conv.numero_whatsapp)
+        : undefined;
+      if ((tel && !tel.startsWith("revisar")) || jidLid) {
+        void sincronizarConEvolution({ telefono: tel || undefined, jid: jidLid, silencioso: true });
       }
     }
   }
@@ -5500,7 +5523,12 @@ export default function CRMApp() {
                           const esApi = et?.cuenta_responsable === "meta_business";
                           return (
                             <span className="text-[11px] text-wa-mute flex items-center gap-1 min-w-0">
-                              <span className="truncate font-mono">{getTelefonoE164(clienteActual, selectedConv) || "Sin número"}</span>
+                              <span className="truncate font-mono">
+                                {getTelefonoE164(clienteActual, selectedConv) ||
+                                  (esContactoLidSinTelefono(clienteActual, selectedConv)
+                                    ? "Sin número visible"
+                                    : "Sin número")}
+                              </span>
                               <span className="flex-shrink-0">·</span>
                               <span className="truncate flex-shrink-0">{et?.nombre || "Nuevo Lead"}</span>
                               <span className="flex-shrink-0" title={`Cuenta responsable: ${esApi ? "WhatsApp API" : "WhatsApp Personal"}`}>{esApi ? "🌐" : "👤"}</span>
@@ -5868,7 +5896,10 @@ export default function CRMApp() {
                       {/* El número del cliente SIEMPRE visible en la tarjeta (formato +país) */}
                       <p className="text-xs text-gray-300 mt-1 flex items-center justify-center gap-1.5 font-mono bg-background border border-border rounded-lg py-1.5 px-2">
                         <Phone className="w-3 h-3 text-purple-400 flex-shrink-0" />
-                        {getTelefonoE164(clienteActual, selectedConv) || "Sin número"}
+                        {getTelefonoE164(clienteActual, selectedConv) ||
+                          (esContactoLidSinTelefono(clienteActual, selectedConv)
+                            ? "WhatsApp sin número visible"
+                            : "Sin número")}
                       </p>
                       <button
                         onClick={guardarContactoCliente}

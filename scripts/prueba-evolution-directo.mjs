@@ -344,6 +344,41 @@ async function correr() {
   assert.ok(Array.isArray(diag.mensajes_recientes_top15) && diag.mensajes_recientes_top15.length >= 1);
   console.log("✅ 8. Diagnóstico Evolution devuelve webhook, chats_top10 y mensajes_recientes_top15");
 
+  // 9) @lid sin remoteJidAlt ni contacto resuelto NO se descarta en webhook
+  const r9 = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: { id: "WA-LID-ONLY-1", remoteJid: "25031220445347@lid", remoteJidAlt: null, fromMe: false },
+      message: { conversation: "No me confirmaste nada" },
+      messageTimestamp: Math.floor(Date.now() / 1000) + 10,
+      pushName: "Estban Rojas",
+    },
+  });
+  assert.equal(r9.mensajes_nuevos, 1);
+  assert.ok(db.clientes.some((c) => c.telefono === "25031220445347@lid" && c.nombre === "Estban Rojas"));
+  console.log("✅ 9. Mensaje @lid sin remoteJidAlt se guarda sin perderse bajo el JID @lid");
+
+  // 10) Sync directo también recupera chats @lid sin remoteJidAlt
+  evoChats.unshift({
+    remoteJid: "80157729632483@lid",
+    remoteJidAlt: null,
+    conversationTimestamp: Math.floor(Date.now() / 1000) + 20,
+    pushName: "Cliente Lid Sync",
+  });
+  evoMessagesByJid.set("80157729632483@lid", [
+    {
+      key: { id: "WA-LID-SYNC-1", remoteJid: "80157729632483@lid", fromMe: false },
+      message: { conversation: "Mensaje desde chat @lid" },
+      messageTimestamp: Math.floor(Date.now() / 1000) + 20,
+      pushName: "Cliente Lid Sync",
+    },
+  ]);
+  const r10 = await sincronizarEvolutionDirecto({ rapido: true });
+  assert.equal(r10.ok, true);
+  assert.ok(db.mensajes.some((m) => m.whatsapp_message_id === "WA-LID-SYNC-1"));
+  console.log("✅ 10. Sync directo recupera mensajes de chats @lid aunque remoteJidAlt sea null");
+
   console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
 }
 

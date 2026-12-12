@@ -51,6 +51,9 @@ export async function POST(req: Request) {
     const chatwootToken = cw.token;
     const chatwootUrl = cw.url;
     const cleanNumber = String(numeroWhatsApp).replace(/[^\d]/g, "");
+    const numeroEvolution = String(numeroWhatsApp).includes("@")
+      ? String(numeroWhatsApp).trim()
+      : cleanNumber;
 
     // ADJUNTO DESDE STORAGE: las respuestas rápidas (y cualquier archivo que ya
     // esté en el bucket) viajan como URL. El servidor la lee dentro de la misma
@@ -349,7 +352,7 @@ export async function POST(req: Request) {
           evoUrl,
           evoKey,
           instance: evoInstance,
-          number: cleanNumber,
+          number: numeroEvolution,
           bytes,
           mime: audioMime,
           fileName: outgoingName,
@@ -375,7 +378,7 @@ export async function POST(req: Request) {
           method: "POST",
           headers: { "Content-Type": "application/json", apikey: evoKey },
           body: JSON.stringify({
-            number: cleanNumber,
+            number: numeroEvolution,
             mediatype,
             mimetype: mime,
             fileName: safeFileName(fileName, mime),
@@ -395,7 +398,7 @@ export async function POST(req: Request) {
         const response = await fetch(`${evoUrl}/message/sendText/${evoInstance}`, {
           method: "POST",
           headers: { "Content-Type": "application/json", apikey: evoKey },
-          body: JSON.stringify({ number: cleanNumber, text: texto || "" }),
+          body: JSON.stringify({ number: numeroEvolution, text: texto || "" }),
         });
         if (!response.ok) {
           const detail = (await response.text()).slice(0, 500);

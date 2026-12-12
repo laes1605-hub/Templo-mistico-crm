@@ -1324,9 +1324,9 @@ async function sincronizarMensajesDeConv(
     : "id,tipo,tipo_contenido,contenido,creado_en";
 
   const [rVentana, rUrls, rPesados, rPorId] = await Promise.all([
-    sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&creado_en=gte.${encodeURIComponent(desde)}&select=${sel}&order=creado_en.asc&limit=300`),
-    sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&creado_en=gte.${encodeURIComponent(desde)}&url_archivo=not.like.data:*&select=id,url_archivo&limit=300`),
-    sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&creado_en=gte.${encodeURIComponent(desde)}&url_archivo=like.data:*&select=id&limit=300`),
+    sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&creado_en=gte.${encodeURIComponent(desde)}&select=${sel}&order=creado_en.desc&limit=300`),
+    sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&creado_en=gte.${encodeURIComponent(desde)}&url_archivo=not.like.data:*&select=id,url_archivo&order=creado_en.desc&limit=300`),
+    sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&creado_en=gte.${encodeURIComponent(desde)}&url_archivo=like.data:*&select=id&order=creado_en.desc&limit=300`),
     tieneColWaId && waIds.length > 0
       ? sbFetch(`/mensajes?conversacion_id=eq.${conv.id}&whatsapp_message_id=in.(${waIds.map((x) => encodeURIComponent(x)).join(",")})&select=${sel}`)
       : Promise.resolve({ ok: true, status: 200, json: [], texto: "" } as Resp),
@@ -1757,7 +1757,6 @@ export async function sincronizarEvolutionDirecto(opciones: {
         }
       }
       const jids = Array.from(jidsSet);
-      let totalMensajesVistos = 0;
 
       const procesarJidPuntual = async (jid: string) => {
         const cantMsgs = jid.toLowerCase().endsWith("@lid")
@@ -1781,7 +1780,6 @@ export async function sincronizarEvolutionDirecto(opciones: {
           }
         }
         if (mapeados.length === 0) return;
-        totalMensajesVistos += mapeados.length;
         res.conversaciones_recorridas += 1;
 
         let telResueltoLid: string | null = null;
@@ -1838,9 +1836,10 @@ export async function sincronizarEvolutionDirecto(opciones: {
         await procesarJidPuntual(jid);
       }
 
-      // Si el chat real en Supabase tiene teléfono (+57...) pero sus mensajes en
-      // Evolution viven bajo un JID @lid aún no cacheado, buscarlo por foto.
-      if (totalMensajesVistos === 0 && telNorm) {
+      // Si el chat real en Supabase tiene teléfono (+57...) pero sus mensajes recientes
+      // en Evolution viven bajo un JID @lid aún no cacheado, buscarlo también por foto
+      // aunque el JID @s.whatsapp.net tenga mensajes antiguos.
+      if (telNorm && !jids.some((j) => j.toLowerCase().endsWith("@lid"))) {
         const lidDescubierto = await buscarLidPorTelefonoEnEvo(telNorm);
         if (lidDescubierto && !jidsSet.has(lidDescubierto)) {
           await procesarJidPuntual(lidDescubierto);

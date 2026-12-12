@@ -109,6 +109,16 @@ global.fetch = async (url, init = {}) => {
               remoteJid: "573228889900@s.whatsapp.net",
               profilePicUrl: "https://pps.whatsapp.net/v/t61.24694-24/999999999_1111111111111111_222222222222222222_n.jpg?oh=abc&oe=def",
             },
+            {
+              id: "cm888dualcontact01",
+              remoteJid: "573119998877@s.whatsapp.net",
+              profilePicUrl: "https://pps.whatsapp.net/v/t61.24694-24/888888888_3333333333333333_444444444444444444_n.jpg?oh=abc&oe=def",
+            },
+            {
+              id: "cm888duallid01",
+              remoteJid: "11223344556677@lid",
+              profilePicUrl: "https://pps.whatsapp.net/v/t61.24694-24/888888888_3333333333333333_444444444444444444_n.jpg?oh=abc&oe=def",
+            },
           ]),
           { status: 200 }
         );
@@ -657,6 +667,32 @@ async function correr() {
   assert.equal(cliLimpio.telefono_display, null);
   assert.equal(cliLimpio.nombre, "Cliente WhatsApp");
   console.log("✅ 17. @lid sin número limpia telefono_display 'WhatsApp 544433' (nunca +544433) y nombre 'Você'");
+
+  // 18) Si un teléfono real (+573119998877) tiene mensajes viejos en @s.whatsapp.net Y nuevos en @lid, abrir el chat trae AMBOS
+  const tsDual = Math.floor(Date.now() / 1000) + 300;
+  evoMessagesByJid.set("573119998877@s.whatsapp.net", [
+    {
+      key: { id: "WA-DUAL-OLD", remoteJid: "573119998877@s.whatsapp.net", fromMe: false },
+      message: { conversation: "Mensaje viejo en s.whatsapp.net" },
+      messageTimestamp: tsDual,
+      pushName: "Cliente Dual",
+    },
+  ]);
+  evoMessagesByJid.set("11223344556677@lid", [
+    {
+      key: { id: "WA-DUAL-NEW-LID", remoteJid: "11223344556677@lid", fromMe: false },
+      message: { conversation: "Mensaje nuevo que llegó por @lid" },
+      messageTimestamp: tsDual + 30,
+      pushName: "Cliente Dual",
+    },
+  ]);
+  const r18 = await sincronizarEvolutionDirecto({ telefono: "+573119998877", completa: true });
+  assert.equal(r18.ok, true);
+  const convDual = db.conversaciones.find((c) => c.numero_whatsapp === "+573119998877");
+  assert.ok(convDual);
+  assert.ok(db.mensajes.some((m) => m.conversacion_id === convDual.id && m.whatsapp_message_id === "WA-DUAL-OLD"));
+  assert.ok(db.mensajes.some((m) => m.conversacion_id === convDual.id && m.whatsapp_message_id === "WA-DUAL-NEW-LID"));
+  console.log("✅ 18. Abrir chat por teléfono real trae mensajes tanto de @s.whatsapp.net como del @lid equivalente");
 
   console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
 }

@@ -217,11 +217,16 @@ function extraerTelefonoDeObjetoEvo(obj: any): string | null {
     obj?.remoteJidAlt,
     obj?.phoneNumber,
     obj?.number,
+    obj?.pn,
+    obj?.phone,
     obj?.wuid,
+    obj?.jid,
     obj?.senderPn,
     obj?.participantPn,
     obj?.key?.remoteJidAlt,
     obj?.key?.participantAlt,
+    obj?.key?.senderPn,
+    obj?.key?.participantPn,
     obj?.remoteJid,
     obj?.id,
   ];
@@ -1219,6 +1224,26 @@ function nuevoResultadoEvo(): ResultadoSyncEvo {
   };
 }
 
+export async function registrarBreadcrumbWebhookEvolution(info: Record<string, any>): Promise<void> {
+  try {
+    const ahora = new Date().toISOString();
+    await sbFetch("/config_general?on_conflict=clave", {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify([
+        {
+          clave: "evolution_ultimo_webhook",
+          valor: JSON.stringify({ en: ahora, ...info }).slice(0, 2000),
+          descripcion: "Último payload recibido en /api/evolution/webhook (solo metadatos)",
+          actualizado_en: ahora,
+        },
+      ]),
+    });
+  } catch {
+    // Nunca romper el webhook por telemetría
+  }
+}
+
 export async function procesarWebhookEvolution(body: any): Promise<ResultadoSyncEvo> {
   const inicio = Date.now();
   const res = nuevoResultadoEvo();
@@ -1256,6 +1281,20 @@ export async function procesarWebhookEvolution(body: any): Promise<ResultadoSync
           : body.data
             ? [body.data]
             : [];
+
+      if (itemsRaw[0] && typeof itemsRaw[0] === "object") {
+        const primero = itemsRaw[0];
+        void registrarBreadcrumbWebhookEvolution({
+          autorizado: true,
+          evento: eventoNorm,
+          body_keys: Object.keys(body),
+          data_keys: Object.keys(primero),
+          key: primero?.key || null,
+          senderPn: primero?.senderPn || null,
+          participantPn: primero?.participantPn || null,
+          remoteJidAlt: primero?.remoteJidAlt || null,
+        });
+      }
 
       // Agrupar por teléfono resuelto (normalmente llega 1 mensaje)
       const porTelefono = new Map<
@@ -1701,12 +1740,14 @@ export async function diagnosticoEvolution() {
     ),
   ]);
 
-  const chatsTop10 = extraerListaChatsEvo(rChats.json)
+  const chatsOrdenados = extraerListaChatsEvo(rChats.json)
     .filter((c) => {
       const jid = String(c?.remoteJid || c?.id || "");
       return jid && !esJidIgnorable(jid);
     })
-    .sort((a, b) => timestampDeChatEvo(b) - timestampDeChatEvo(a))
+    .sort((a, b) => timestampDeChatEvo(b) - timestampDeChatEvo(a));
+
+  const chatsTop10 = chatsOrdenados
     .slice(0, 10)
     .map((c) => {
       const actMs = timestampDeChatEvo(c);
@@ -1740,7 +1781,8 @@ export async function diagnosticoEvolution() {
       };
     });
 
-  const primerLid = chatsTop10.find((c) => String(c.remoteJid || "").endsWith("@lid"))?.remoteJid;
+  const primerChatLid = chatsOrdenados.find((c) => String(c?.remoteJid || c?.id || "").endsWith("@lid")) || null;
+  const primerLid = primerChatLid ? String(primerChatLid.remoteJid || primerChatLid.id) : null;
   let lidProbe: any = null;
   if (primerLid) {
     const [rContRemote, rProf, rWaNum, rLidMsgs] = await Promise.all([
@@ -1765,12 +1807,69 @@ export async function diagnosticoEvolution() {
         5000
       ),
     ]);
+
+    const lidMsgsLista = extraerListaMensajesEvo(rLidMsgs.json);
+    const pushPrimerLid =
+      (Array.isArray(rContRemote.json) && rContRemote.json[0]?.pushName) ||
+      rProf.json?.name ||
+      lidMsgsLista[0]?.pushName ||
+      primerChatLid?.pushName ||
+      null;
+
+    let contPushName: any = null;
+    if (pushPrimerLid) {
+      const rPush = await evoFetch(
+        `/chat/findContacts/${encodeURIComponent(cfg.instance)}`,
+        { method: "POST", body: JSON.stringify({ where: { pushName: String(pushPrimerLid) } }) },
+        5000
+      );
+      contPushName = rPush.ok ? rPush.json : { status: rPush.status };
+    }
+
+    const cwUrl = (process.env.CHATWOOT_URL || process.env.CHATWOOT_BASE_URL || "").replace(/\/$/, "");
+    const cwToken = (process.env.CHATWOOT_API_TOKEN || "").trim();
+    const cwAccount = (process.env.CHATWOOT_ACCOUNT_ID || "1").trim();
+    let chatwootProbe: any = { configurado: Boolean(cwUrl && cwToken) };
+    if (cwUrl && cwToken) {
+      try {
+        const q = encodeURIComponent(pushPrimerLid ? String(pushPrimerLid) : soloDigitos(primerLid));
+        const rCw = await fetch(`${cwUrl}/api/v1/accounts/${cwAccount}/contacts/search?q=${q}`, {
+          headers: { api_access_token: cwToken },
+        });
+        const jCw = await rCw.json().catch(() => null);
+        chatwootProbe = {
+          configurado: true,
+          status: rCw.status,
+          muestra: (Array.isArray(jCw?.payload) ? jCw.payload : []).slice(0, 5).map((c: any) => ({
+            id: c?.id,
+            name: c?.name,
+            identifier: c?.identifier,
+            has_phone: Boolean(c?.phone_number),
+            phone_tail: c?.phone_number ? String(c.phone_number).slice(-4) : null,
+          })),
+        };
+      } catch (e: any) {
+        chatwootProbe.error = e?.message || "error";
+      }
+    }
+
+    const photoId = whatsappPhotoKey(
+      (Array.isArray(rContRemote.json) && rContRemote.json[0]?.profilePicUrl) || rProf.json?.picture
+    );
+    const resueltoAhora = await resolverLidATelefono(primerLid);
+
     lidProbe = {
       lid: primerLid,
+      resuelto_ahora: resueltoAhora,
+      photo_key: photoId,
+      chat_raw_keys: primerChatLid ? Object.keys(primerChatLid) : [],
+      chat_last_message_keys: primerChatLid?.lastMessage ? Object.keys(primerChatLid.lastMessage) : [],
       findContacts_remoteJid: rContRemote.ok ? rContRemote.json : { status: rContRemote.status },
+      findContacts_pushName: contPushName,
       fetchProfile: rProf.ok ? rProf.json : { status: rProf.status },
       whatsappNumbers: rWaNum.ok ? rWaNum.json : { status: rWaNum.status },
-      findMessages_sample_keys: extraerListaMensajesEvo(rLidMsgs.json)
+      findMessages_raw_keys: lidMsgsLista[0] ? Object.keys(lidMsgsLista[0]) : [],
+      findMessages_sample_keys: lidMsgsLista
         .slice(0, 3)
         .map((m) => ({
           key: m?.key || null,
@@ -1778,6 +1877,7 @@ export async function diagnosticoEvolution() {
           participantPn: m?.participantPn || null,
           pushName: m?.pushName || null,
         })),
+      chatwoot_probe: chatwootProbe,
     };
   }
 
@@ -1788,12 +1888,30 @@ export async function diagnosticoEvolution() {
     webhookSanitizado.url = webhookSanitizado.url.replace(/([?&]key=)[^&]+/i, "$1***");
   }
 
+  let ultimoWebhook: any = null;
+  try {
+    const rUlt = await sbFetch(
+      `/config_general?clave=eq.evolution_ultimo_webhook&select=valor,actualizado_en&limit=1`
+    );
+    const filaUlt = rUlt.ok && Array.isArray(rUlt.json) ? rUlt.json[0] : null;
+    if (filaUlt?.valor) {
+      try {
+        ultimoWebhook = JSON.parse(String(filaUlt.valor));
+      } catch {
+        ultimoWebhook = { raw: String(filaUlt.valor) };
+      }
+    }
+  } catch {
+    ultimoWebhook = null;
+  }
+
   return {
     ok: true,
     instance: cfg.instance,
     url: cfg.url,
     evo_version: rRoot.ok ? rRoot.json?.version || rRoot.json : null,
     webhook_secret_configurado: Boolean((process.env.EVOLUTION_WEBHOOK_SECRET || "").trim()),
+    ultimo_webhook_recibido: ultimoWebhook,
     estado,
     webhook: webhookSanitizado,
     chats_total: extraerListaChatsEvo(rChats.json).length,

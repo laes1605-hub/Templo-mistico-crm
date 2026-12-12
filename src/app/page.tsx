@@ -1832,7 +1832,7 @@ export default function CRMApp() {
    * Supabase Realtime se durmió en la APK.
    */
   async function sincronizarConEvolution(
-    opciones: { telefono?: string; jid?: string; completa?: boolean; silencioso?: boolean; rapido?: boolean; presupuesto?: number } = {}
+    opciones: { telefono?: string; jid?: string; completa?: boolean; silencioso?: boolean; rapido?: boolean; presupuesto?: number; paso?: number } = {}
   ) {
     const lock = (opciones.telefono || opciones.jid)
       ? sincronizandoEvoChatRef
@@ -1841,6 +1841,7 @@ export default function CRMApp() {
         : sincronizandoEvoRef;
     if (lock.current) return;
     lock.current = true;
+    let encadenarSiguiente = false;
     try {
       const params = new URLSearchParams();
       if (opciones.telefono) params.set("telefono", opciones.telefono);
@@ -1868,10 +1869,26 @@ export default function CRMApp() {
           await refrescarMensajesDelta(convAbierta);
         }
       }
+      const pasoActual = opciones.paso ?? 0;
+      if (
+        opciones.completa &&
+        !opciones.telefono &&
+        !opciones.jid &&
+        Number(data?.pendientes) > 0 &&
+        pasoActual < 6
+      ) {
+        encadenarSiguiente = true;
+      }
     } catch (e) {
       console.warn("Sincronización directa con Evolution falló (se reintentará):", e);
     } finally {
       lock.current = false;
+    }
+    if (encadenarSiguiente) {
+      setTimeout(() => {
+        if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+        void sincronizarConEvolution({ ...opciones, paso: (opciones.paso ?? 0) + 1 });
+      }, 1200);
     }
   }
 
@@ -2012,12 +2029,16 @@ export default function CRMApp() {
         });
       }
       const tel = getTelefonoE164(conv?.clientes, conv);
-      const jidLid = !tel && String(conv?.numero_whatsapp || "").toLowerCase().includes("@lid")
-        ? String(conv.numero_whatsapp)
-        : undefined;
+      const rawNumConv = String(conv?.numero_whatsapp || "").trim();
+      const rawTelCli = String(conv?.clientes?.telefono || "").trim();
+      const jidLid = rawNumConv.toLowerCase().includes("@lid")
+        ? rawNumConv
+        : rawTelCli.toLowerCase().includes("@lid")
+          ? rawTelCli
+          : undefined;
       if ((tel && !tel.startsWith("revisar")) || jidLid) {
         void sincronizarConEvolution({
-          telefono: tel || undefined,
+          telefono: tel && !tel.startsWith("revisar") ? tel : undefined,
           jid: jidLid,
           silencioso: true,
           rapido: true,
@@ -3700,11 +3721,19 @@ export default function CRMApp() {
         void sincronizarConChatwoot({ conversacionId: idsConv, silencioso: true });
       }
       const tel = getTelefonoE164(conv?.clientes, conv);
-      const jidLid = !tel && String(conv?.numero_whatsapp || "").toLowerCase().includes("@lid")
-        ? String(conv.numero_whatsapp)
-        : undefined;
+      const rawNumConv = String(conv?.numero_whatsapp || "").trim();
+      const rawTelCli = String(conv?.clientes?.telefono || "").trim();
+      const jidLid = rawNumConv.toLowerCase().includes("@lid")
+        ? rawNumConv
+        : rawTelCli.toLowerCase().includes("@lid")
+          ? rawTelCli
+          : undefined;
       if ((tel && !tel.startsWith("revisar")) || jidLid) {
-        void sincronizarConEvolution({ telefono: tel || undefined, jid: jidLid, silencioso: true });
+        void sincronizarConEvolution({
+          telefono: tel && !tel.startsWith("revisar") ? tel : undefined,
+          jid: jidLid,
+          silencioso: true,
+        });
       }
     }
   }

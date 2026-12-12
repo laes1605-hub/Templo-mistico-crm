@@ -285,15 +285,46 @@ function whatsappPhotoKey(url: unknown): string | null {
   return m ? m[1] : null;
 }
 
-let cacheContactosEvo: { expira: number; porFoto: Map<string, string[]> } | null = null;
+let cacheContactosEvo: {
+  expira: number;
+  porFoto: Map<string, string[]>;
+  lidPorFoto: Map<string, string[]>;
+  fotoPorTel: Map<string, string>;
+} | null = null;
 
-async function buscarTelefonoPorFotoEnEvo(photoKey: string): Promise<string | null> {
-  if (!photoKey) return null;
+function indexarItemsEnMapaFotos(
+  items: any[],
+  porFoto: Map<string, string[]>,
+  lidPorFoto: Map<string, string[]>,
+  fotoPorTel: Map<string, string>
+) {
+  for (const c of items) {
+    const key = whatsappPhotoKey(c?.profilePicUrl || c?.picture);
+    if (!key) continue;
+    const tel = extraerTelefonoDeObjetoEvo(c);
+    if (tel) {
+      const arr = porFoto.get(key) || [];
+      if (!arr.includes(tel)) arr.push(tel);
+      porFoto.set(key, arr);
+      if (!fotoPorTel.has(tel)) fotoPorTel.set(tel, key);
+    }
+    const jid = String(c?.remoteJid || c?.id || "").trim();
+    if (jid.toLowerCase().endsWith("@lid")) {
+      const arrLid = lidPorFoto.get(key) || [];
+      if (!arrLid.includes(jid)) arrLid.push(jid);
+      lidPorFoto.set(key, arrLid);
+    }
+  }
+}
+
+async function cargarMapaFotosEvo(chatsExtra: any[] = []) {
   const cfg = evolutionConfig();
   if (!cfg.key) return null;
 
   if (!cacheContactosEvo || cacheContactosEvo.expira <= Date.now()) {
     const porFoto = new Map<string, string[]>();
+    const lidPorFoto = new Map<string, string[]>();
+    const fotoPorTel = new Map<string, string>();
     const r = await evoFetch(
       `/chat/findContacts/${encodeURIComponent(cfg.instance)}`,
       { method: "POST", body: JSON.stringify({}) },
@@ -306,19 +337,79 @@ async function buscarTelefonoPorFotoEnEvo(photoKey: string): Promise<string | nu
         : Array.isArray(r.json?.data)
           ? r.json.data
           : [];
-    for (const c of lista) {
-      const tel = extraerTelefonoDeObjetoEvo(c);
-      const key = whatsappPhotoKey(c?.profilePicUrl || c?.picture);
-      if (!tel || !key) continue;
-      const arr = porFoto.get(key) || [];
-      if (!arr.includes(tel)) arr.push(tel);
-      porFoto.set(key, arr);
-    }
-    cacheContactosEvo = { expira: Date.now() + 10 * 60_000, porFoto };
+    indexarItemsEnMapaFotos(lista, porFoto, lidPorFoto, fotoPorTel);
+    cacheContactosEvo = { expira: Date.now() + 10 * 60_000, porFoto, lidPorFoto, fotoPorTel };
   }
 
-  const hits = cacheContactosEvo.porFoto.get(photoKey) || [];
+  if (chatsExtra.length > 0 && cacheContactosEvo) {
+    indexarItemsEnMapaFotos(
+      chatsExtra,
+      cacheContactosEvo.porFoto,
+      cacheContactosEvo.lidPorFoto,
+      cacheContactosEvo.fotoPorTel
+    );
+  }
+  return cacheContactosEvo;
+}
+
+async function buscarTelefonoPorFotoEnEvo(photoKey: string): Promise<string | null> {
+  if (!photoKey) return null;
+  const mapa = await cargarMapaFotosEvo();
+  if (!mapa) return null;
+  const hits = mapa.porFoto.get(photoKey) || [];
   return hits.length === 1 ? hits[0] : null;
+}
+
+async function buscarLidPorTelefonoEnEvo(telefonoNorm: string): Promise<string | null> {
+  const cfg = evolutionConfig();
+  if (!cfg.key || !telefonoNorm) return null;
+  const cacheado = cacheTelefonoAJid.get(telefonoNorm);
+  if (cacheado && cacheado.expira > Date.now() && cacheado.jid.toLowerCase().endsWith("@lid")) {
+    return cacheado.jid;
+  }
+
+  const mapa = await cargarMapaFotosEvo();
+  let photoKey = mapa?.fotoPorTel.get(telefonoNorm) || null;
+  if (!photoKey) {
+    const dig = soloDigitos(telefonoNorm);
+    if (dig) {
+      const rProf = await evoFetch(
+        `/chat/fetchProfile/${encodeURIComponent(cfg.instance)}`,
+        { method: "POST", body: JSON.stringify({ number: dig }) },
+        4000
+      );
+      if (rProf.ok && rProf.json) {
+        photoKey = whatsappPhotoKey(rProf.json?.picture || rProf.json?.profilePicUrl);
+      }
+    }
+  }
+  if (!photoKey) {
+    const rCli = await sbFetch(
+      `/clientes?telefono=eq.${encodeURIComponent(telefonoNorm)}&select=foto_url&limit=1`
+    );
+    if (rCli.ok && Array.isArray(rCli.json) && rCli.json[0]?.foto_url) {
+      photoKey = whatsappPhotoKey(rCli.json[0].foto_url);
+    }
+  }
+  if (!photoKey) return null;
+
+  let lids = mapa?.lidPorFoto.get(photoKey) || [];
+  if (lids.length === 0) {
+    const rChats = await evoFetch(
+      `/chat/findChats/${encodeURIComponent(cfg.instance)}`,
+      { method: "POST", body: JSON.stringify({}) },
+      8000
+    );
+    if (rChats.ok && rChats.json) {
+      const mapaAct = await cargarMapaFotosEvo(extraerListaChatsEvo(rChats.json));
+      lids = mapaAct?.lidPorFoto.get(photoKey) || [];
+    }
+  }
+  if (lids.length === 1) {
+    recordarJidDeTelefono(telefonoNorm, lids[0]);
+    return lids[0];
+  }
+  return null;
 }
 
 async function buscarTelefonoPorFotoEnSupabase(photoKey: string): Promise<string | null> {
@@ -819,6 +910,7 @@ async function asegurarClienteYConversacion(opts: {
   telefono: string;
   display: string;
   pushName: string | null;
+  pushNameConfiable?: boolean;
   fotoUrl: string | null;
   esEntrante: boolean;
   resumen: string;
@@ -892,11 +984,12 @@ async function asegurarClienteYConversacion(opts: {
     }
   }
 
+  const puedeUsarNombre = Boolean((opts.esEntrante || opts.pushNameConfiable) && opts.pushName && opts.pushName.trim());
+
   if (!clienteId) {
-    const nombreInicial =
-      opts.esEntrante && opts.pushName && opts.pushName.trim()
-        ? opts.pushName.trim()
-        : "Cliente WhatsApp";
+    const nombreInicial = puedeUsarNombre
+      ? String(opts.pushName).trim()
+      : "Cliente WhatsApp";
     const nuevoCli = await depurar("clientes", {
       telefono: opts.telefono,
       telefono_display: opts.display,
@@ -920,17 +1013,16 @@ async function asegurarClienteYConversacion(opts: {
         clienteId = rebusq.json[0].id;
       }
     }
-  } else if (opts.esEntrante) {
+  } else if (opts.esEntrante || opts.pushNameConfiable || opts.fotoUrl) {
     const cambios: Record<string, any> = {};
     const nombreActual = String(clienteExistente?.nombre || "").trim();
     const tieneManual = Boolean(String(clienteExistente?.nombre_manual || "").trim());
     if (
       !tieneManual &&
-      opts.pushName &&
-      opts.pushName.trim() &&
+      puedeUsarNombre &&
       (!nombreActual || nombreActual === "Cliente WhatsApp")
     ) {
-      cambios.nombre = opts.pushName.trim();
+      cambios.nombre = String(opts.pushName).trim();
     }
     if (opts.fotoUrl && !clienteExistente?.foto_url) {
       cambios.foto_url = opts.fotoUrl;
@@ -1469,14 +1561,17 @@ export async function sincronizarEvolutionDirecto(opciones: {
     // 2) Camino puntual para un chat abierto (por teléfono o JID)
     if (esChatPuntual) {
       const jidsSet = new Set<string>();
+      const rawTel = opciones.telefono ? String(opciones.telefono).trim() : "";
+      const telNorm = rawTel && !rawTel.includes("@") && pareceTelefonoReal(rawTel)
+        ? normalizarTelefono(rawTel)
+        : "";
       if (opciones.jid) {
         jidsSet.add(String(opciones.jid).trim());
-      } else if (opciones.telefono) {
-        const rawTel = String(opciones.telefono).trim();
+      }
+      if (rawTel) {
         if (rawTel.includes("@")) {
           jidsSet.add(rawTel);
         } else {
-          const telNorm = normalizarTelefono(rawTel);
           const cacheado = telNorm ? cacheTelefonoAJid.get(telNorm) : null;
           if (cacheado && cacheado.expira > Date.now()) {
             jidsSet.add(cacheado.jid);
@@ -1488,8 +1583,9 @@ export async function sincronizarEvolutionDirecto(opciones: {
         }
       }
       const jids = Array.from(jidsSet);
+      let totalMensajesVistos = 0;
 
-      for (const jid of jids) {
+      const procesarJidPuntual = async (jid: string) => {
         const items = await traerMensajesChatEvo(jid, opciones.completa ? 60 : 30);
         const mapeados: MensajeEvoMapeado[] = [];
         let pushName: string | null = null;
@@ -1507,29 +1603,38 @@ export async function sincronizarEvolutionDirecto(opciones: {
             if (!pushName && it?.pushName) pushName = String(it.pushName);
           }
         }
-        if (mapeados.length === 0) continue;
+        if (mapeados.length === 0) return;
+        totalMensajesVistos += mapeados.length;
         res.conversaciones_recorridas += 1;
+
+        let telResueltoLid: string | null = null;
+        if (!telDesdeItem && jid.toLowerCase().endsWith("@lid")) {
+          telResueltoLid = await resolverLidATelefono(jid, { omitirMensajes: true });
+        }
+
+        const telDirectoOpt =
+          telNorm
+            ? { telefono: telNorm, display: telNorm, jid }
+            : null;
         const telInfo =
           (telDesdeItem
             ? { telefono: telDesdeItem, display: telDesdeItem, jid }
             : null) ||
-          (opciones.telefono && String(opciones.telefono).includes("@")
-            ? {
-                telefono: String(opciones.telefono).trim(),
-                display: pushName || `WhatsApp ${soloDigitos(opciones.telefono).slice(-6)}`,
-                jid,
-              }
+          (telResueltoLid
+            ? { telefono: telResueltoLid, display: telResueltoLid, jid }
             : null) ||
-          (opciones.telefono && pareceTelefonoReal(opciones.telefono)
+          telDirectoOpt ||
+          (rawTel && rawTel.includes("@")
             ? {
-                telefono: normalizarTelefono(opciones.telefono),
-                display: normalizarTelefono(opciones.telefono),
+                telefono: rawTel,
+                display: pushName || `WhatsApp ${soloDigitos(rawTel).slice(-6)}`,
                 jid,
               }
             : null) ||
           (await resolverTelefonoDeItem({ key: { remoteJid: jid }, pushName }));
-        if (!telInfo) continue;
+        if (!telInfo) return;
 
+        recordarJidDeTelefono(telInfo.telefono, jid);
         mapeados.sort((a, b) => Date.parse(a.creado_en) - Date.parse(b.creado_en));
         const ultimo = mapeados[mapeados.length - 1];
         const conv = await asegurarClienteYConversacion({
@@ -1545,7 +1650,21 @@ export async function sincronizarEvolutionDirecto(opciones: {
         if (conv) {
           await sincronizarMensajesDeConv(conv, mapeados, res);
         }
+      };
+
+      for (const jid of jids) {
+        await procesarJidPuntual(jid);
       }
+
+      // Si el chat real en Supabase tiene teléfono (+57...) pero sus mensajes en
+      // Evolution viven bajo un JID @lid aún no cacheado, buscarlo por foto.
+      if (totalMensajesVistos === 0 && telNorm) {
+        const lidDescubierto = await buscarLidPorTelefonoEnEvo(telNorm);
+        if (lidDescubierto && !jidsSet.has(lidDescubierto)) {
+          await procesarJidPuntual(lidDescubierto);
+        }
+      }
+
       res.tardo_ms = Date.now() - inicio;
       res.ok = res.errores.length === 0;
       return res;
@@ -1573,6 +1692,10 @@ export async function sincronizarEvolutionDirecto(opciones: {
         return jid && !esJidIgnorable(jid);
       })
       .sort((a, b) => timestampDeChatEvo(b) - timestampDeChatEvo(a));
+
+    if (chatsRaw.some((c) => String(c?.remoteJid || c?.id || "").toLowerCase().endsWith("@lid"))) {
+      await cargarMapaFotosEvo(chatsRaw);
+    }
 
     const topeChats = opciones.rapido ? 60 : 120;
     const chats = chatsRaw.slice(0, topeChats);
@@ -1621,7 +1744,7 @@ export async function sincronizarEvolutionDirecto(opciones: {
         const hit = cacheLidTelefono.get(jid);
         if (hit && hit.expira > ahora) {
           telReal = hit.telefono;
-        } else if (lidConsultas < 25 && Date.now() < deadline) {
+        } else if (lidConsultas < 40 && Date.now() < deadline) {
           lidConsultas += 1;
           telReal = await resolverLidATelefono(jid, {
             omitirMensajes: true,
@@ -1634,7 +1757,7 @@ export async function sincronizarEvolutionDirecto(opciones: {
       if (!telReal && !esLid) continue;
 
       const tel = telReal || jid;
-      const pushChat = c?.pushName || c?.name || c?.lastMessage?.pushName || null;
+      const pushChat = c?.name || c?.pushName || c?.lastMessage?.pushName || null;
       const display = telReal || (pushChat ? String(pushChat).trim() : `WhatsApp ${soloDigitos(jid).slice(-6) || jid}`);
       recordarJidDeTelefono(tel, jid);
 
@@ -1643,8 +1766,9 @@ export async function sincronizarEvolutionDirecto(opciones: {
 
       const conv = mapaPorTelefono.get(tel) || null;
       const sbMs = conv?.ultimo_mensaje_en ? Date.parse(conv.ultimo_mensaje_en) || 0 : 0;
+      const tieneLidSinFusionar = Boolean(telReal && esLid && mapaPorTelefono.has(jid));
 
-      if (!opciones.completa) {
+      if (!opciones.completa && !tieneLidSinFusionar) {
         const limpio = cacheChatsLimpiosEvo.get(jid);
         if (limpio && limpio.expira > ahora && actMs > 0 && actMs <= limpio.actMs) continue;
         // Tolerancia amplia (90 s) por posible desfase de reloj entre Contabo
@@ -1665,7 +1789,12 @@ export async function sincronizarEvolutionDirecto(opciones: {
       const { chat, jid, tel, display, actMs } = aProcesar[i];
       const items = await traerMensajesChatEvo(jid, opciones.completa ? 40 : 20);
       const mapeados: MensajeEvoMapeado[] = [];
-      let pushName: string | null = chat?.pushName || chat?.name || null;
+      const pushNameChat = chat?.name
+        ? String(chat.name)
+        : chat?.pushName && chat?.lastMessage?.key?.fromMe !== true
+          ? String(chat.pushName)
+          : null;
+      let pushName: string | null = pushNameChat;
       let esEntrante = false;
       let telEnMensajes: string | null = null;
       for (const it of items) {
@@ -1698,6 +1827,7 @@ export async function sincronizarEvolutionDirecto(opciones: {
         telefono: telFinal,
         display: displayFinal,
         pushName,
+        pushNameConfiable: Boolean(pushNameChat),
         fotoUrl: chat?.profilePicUrl || null,
         esEntrante,
         resumen: resumenParaLista(ultimo),
@@ -1923,6 +2053,31 @@ export async function diagnosticoEvolution() {
     ultimoWebhook = null;
   }
 
+  const mapaDiag = await cargarMapaFotosEvo(chatsOrdenados);
+  const lidsEnChats = await Promise.all(
+    chatsOrdenados
+      .filter((c) => String(c?.remoteJid || c?.id || "").toLowerCase().endsWith("@lid"))
+      .slice(0, 15)
+      .map(async (c) => {
+        const jid = String(c?.remoteJid || c?.id || "");
+        const pk = whatsappPhotoKey(c?.profilePicUrl || c?.picture);
+        const fotoEvoTel = pk && mapaDiag ? (mapaDiag.porFoto.get(pk)?.[0] || null) : null;
+        const resuelto = await resolverLidATelefono(jid, {
+          omitirMensajes: true,
+          photoUrlHint: c?.profilePicUrl || null,
+        });
+        const actMs = timestampDeChatEvo(c);
+        return {
+          remoteJid: jid,
+          pushName: c?.name || c?.pushName || c?.lastMessage?.pushName || null,
+          photo_key: pk,
+          foto_evo: fotoEvoTel,
+          resuelto_ahora: resuelto,
+          actIso: actMs > 0 ? new Date(actMs).toISOString() : null,
+        };
+      })
+  );
+
   return {
     ok: true,
     instance: cfg.instance,
@@ -1936,6 +2091,7 @@ export async function diagnosticoEvolution() {
     chats_top10: chatsTop10,
     mensajes_status: rMsgs.status,
     mensajes_recientes_top15: mensajesTop15,
+    lids_en_chats: lidsEnChats,
     lid_probe: lidProbe,
   };
 }

@@ -525,6 +525,30 @@ async function correr() {
   assert.ok(db.mensajes.some((m) => m.conversacion_id === convRealLaura.id && m.whatsapp_message_id === "WA-PRIORITY-EVO-1"));
   console.log("✅ 14. Prioridad de foto: Evolution (@s.whatsapp.net) siempre gana sobre filas viejas de Supabase");
 
+  // 15) Abrir chat puntual (@lid o teléfono real cuyo historial en Evolution vive en @lid) sincroniza sus mensajes
+  evoMessagesByJid.set("33344455566677@lid", [
+    {
+      key: { id: "WA-PUNTUAL-LID-1", remoteJid: "33344455566677@lid", fromMe: false },
+      message: { conversation: "Mensaje al abrir @lid puntual" },
+      messageTimestamp: Math.floor(Date.now() / 1000) + 70,
+      pushName: "Laura Foto",
+    },
+  ]);
+  const r15a = await sincronizarEvolutionDirecto({ jid: "33344455566677@lid", completa: true });
+  assert.equal(r15a.ok, true);
+  assert.ok(db.mensajes.some((m) => m.conversacion_id === convRealLaura.id && m.whatsapp_message_id === "WA-PUNTUAL-LID-1"));
+
+  evoMessagesByJid.get("33344455566677@lid").push({
+    key: { id: "WA-PUNTUAL-TEL-1", remoteJid: "33344455566677@lid", fromMe: false },
+    message: { conversation: "Mensaje descubierto al abrir por teléfono real" },
+    messageTimestamp: Math.floor(Date.now() / 1000) + 80,
+    pushName: "Laura Foto",
+  });
+  const r15b = await sincronizarEvolutionDirecto({ telefono: "+573228889900", completa: true });
+  assert.equal(r15b.ok, true);
+  assert.ok(db.mensajes.some((m) => m.conversacion_id === convRealLaura.id && m.whatsapp_message_id === "WA-PUNTUAL-TEL-1"));
+  console.log("✅ 15. Abrir chat puntual (@lid o teléfono real) sincroniza y vincula mensajes de Evolution");
+
   console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
 }
 

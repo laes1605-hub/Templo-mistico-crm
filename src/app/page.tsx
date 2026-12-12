@@ -1141,11 +1141,13 @@ export default function CRMApp() {
     const s = String(raw).trim();
     if (!s) return "";
     if (s.toLowerCase().includes("@lid")) return "";
-    const tieneMas = s.startsWith("+");
-    let digitos = s.replace(/\D/g, "");
+    const sinJid = s.replace(/@(s\.whatsapp\.net|c\.us)$/i, "");
+    if (/[a-z]/i.test(sinJid)) return "";
+    const tieneMas = sinJid.startsWith("+");
+    let digitos = sinJid.replace(/\D/g, "");
     if (!digitos) return "";
     if (!tieneMas) digitos = digitos.replace(/^0+/, ""); // quita prefijo 00 internacional o 0 local
-    if (!digitos) return "";
+    if (digitos.length < 8 || digitos.length > 15) return "";
     return `+${digitos}`;
   }
 
@@ -2229,6 +2231,31 @@ export default function CRMApp() {
       try {
         localStorage.setItem("tm_cache_convs_v1", JSON.stringify(lista.slice(0, 150)));
       } catch {}
+      // Si el chat abierto ganó conversaciones fusionadas (all_conv_ids) o cambió su canal, actualizarlo sin perder mensajes
+      const abierta = selectedConvRef.current;
+      if (abierta) {
+        const actualizada = lista.find(
+          (c: any) =>
+            (abierta.cliente_id && c.cliente_id === abierta.cliente_id) ||
+            c.id === abierta.id ||
+            (Array.isArray(c.all_conv_ids) && c.all_conv_ids.includes(abierta.id))
+        );
+        if (actualizada) {
+          const prevIds = (abierta.all_conv_ids || [abierta.id]).map(String).sort().join(",");
+          const nextIds = (actualizada.all_conv_ids || [actualizada.id]).map(String).sort().join(",");
+          if (
+            prevIds !== nextIds ||
+            actualizada.chatwoot_conversation_id !== abierta.chatwoot_conversation_id ||
+            actualizada.numero_whatsapp !== abierta.numero_whatsapp
+          ) {
+            setSelectedConv(actualizada);
+            if (actualizada.clientes) setClienteActual(actualizada.clientes);
+            if (prevIds !== nextIds) {
+              void fetchMensajes(actualizada);
+            }
+          }
+        }
+      }
     }
     setLoadingChats(false);
   }
@@ -3756,7 +3783,16 @@ export default function CRMApp() {
     setTempDetallesCaso(conv.clientes?.detalles_caso || "");
     setShowMobileDetails(false);
     const cacheKey = claveCacheConv(conv);
-    const msgsCacheados = cacheKey ? mensajesCacheRef.current.get(cacheKey) : undefined;
+    let msgsCacheados = cacheKey ? mensajesCacheRef.current.get(cacheKey) : undefined;
+    if (!msgsCacheados) {
+      const idsSet = new Set((conv.all_conv_ids || [conv.id]).map(String));
+      for (const [k, arr] of mensajesCacheRef.current.entries()) {
+        if (k.split(",").some((id) => idsSet.has(id))) {
+          msgsCacheados = arr;
+          break;
+        }
+      }
+    }
     setMensajes(msgsCacheados || []);
     fetchMensajes(conv);
     fetchPagos(conv.cliente_id);
@@ -3795,17 +3831,41 @@ export default function CRMApp() {
     const convId = typeof conv === "string" ? conv : conv?.id;
     const ids = (typeof conv === "object" && conv?.all_conv_ids) ? conv.all_conv_ids : [convId];
     const cacheKey = claveCacheConv(conv);
-    const { data } = await supabase
+    // Pedir los 1000 mensajes MÁS RECIENTES (desc + reverse) para no quedar
+    // cortados en el tope de 1000 filas de Supabase en chats largos.
+    const { data, error } = await supabase
       .from("mensajes")
       .select("id, conversacion_id, tipo, tipo_contenido, contenido, url_archivo, creado_en, chatwoot_message_id, whatsapp_message_id")
       .in("conversacion_id", ids)
-      .order("creado_en", { ascending: true });
-    if (data) {
-      guardarMensajesEnCache(conv, data);
-      const abiertaKey = claveCacheConv(selectedConvRef.current);
-      if (!abiertaKey || !cacheKey || abiertaKey === cacheKey) {
-        setMensajes(data);
-      }
+      .order("creado_en", { ascending: false })
+      .limit(1000);
+    if (error || !data) return;
+    const cronologicos = [...data].reverse();
+    const idsSet = new Set(ids.map(String));
+    const abiertaKey = claveCacheConv(selectedConvRef.current);
+    const sigueAbierto = !abiertaKey || !cacheKey || abiertaKey === cacheKey;
+
+    if (sigueAbierto) {
+      setMensajes((prev) => {
+        const porId = new Map<string, any>(cronologicos.map((m: any) => [String(m.id), m]));
+        const ahora = Date.now();
+        // Conservar mensajes recién insertados por realtime/envío (<30s) que aún no refleje la lectura
+        for (const m of prev) {
+          if (!idsSet.has(String(m?.conversacion_id))) continue;
+          const k = String(m?.id || "");
+          const ts = Date.parse(m?.creado_en || "") || 0;
+          if (k && !porId.has(k) && ts > 0 && ahora - ts < 30_000) {
+            porId.set(k, m);
+          }
+        }
+        const finalLista = Array.from(porId.values()).sort(
+          (a: any, b: any) => (Date.parse(a.creado_en) || 0) - (Date.parse(b.creado_en) || 0)
+        );
+        guardarMensajesEnCache(conv, finalLista);
+        return finalLista;
+      });
+    } else {
+      guardarMensajesEnCache(conv, cronologicos);
     }
   }
   async function fetchPagos(clienteId: string) {

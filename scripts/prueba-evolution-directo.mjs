@@ -502,6 +502,29 @@ async function correr() {
   assert.ok(db.clientes.some((c) => c.telefono === "44455566677788@lid"));
   console.log("✅ 13. CUID alfanumérico de Evolution jamás se interpreta como número de teléfono");
 
+  // 14) Si Supabase tiene una fila vieja contaminada con la misma foto, SIEMPRE gana Evolution (@s.whatsapp.net)
+  db.clientes.push({
+    id: "cli-corrupto",
+    telefono: "+67105510419",
+    nombre: "Viejo Corrupto",
+    foto_url: "https://pps.whatsapp.net/v/t61.24694-24/999999999_1111111111111111_222222222222222222_n.jpg?oh=old",
+  });
+  const r14 = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: { id: "WA-PRIORITY-EVO-1", remoteJid: "33344455566677@lid", fromMe: false },
+      message: { conversation: "Debe ir al teléfono real de Evolution" },
+      messageTimestamp: Math.floor(Date.now() / 1000) + 60,
+      pushName: "Laura Foto",
+    },
+  });
+  assert.equal(r14.mensajes_nuevos, 1);
+  const convRealLaura = db.conversaciones.find((c) => c.numero_whatsapp === "+573228889900");
+  assert.ok(convRealLaura);
+  assert.ok(db.mensajes.some((m) => m.conversacion_id === convRealLaura.id && m.whatsapp_message_id === "WA-PRIORITY-EVO-1"));
+  console.log("✅ 14. Prioridad de foto: Evolution (@s.whatsapp.net) siempre gana sobre filas viejas de Supabase");
+
   console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
 }
 

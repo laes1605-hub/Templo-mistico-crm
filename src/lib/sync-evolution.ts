@@ -338,7 +338,7 @@ async function buscarTelefonoPorFotoEnSupabase(photoKey: string): Promise<string
 
 async function resolverLidATelefono(
   lidJid: string,
-  opciones: { omitirMensajes?: boolean } = {}
+  opciones: { omitirMensajes?: boolean; photoUrlHint?: string | null } = {}
 ): Promise<string | null> {
   const clave = String(lidJid || "").trim();
   if (!clave) return null;
@@ -348,7 +348,7 @@ async function resolverLidATelefono(
   const cfg = evolutionConfig();
   if (!cfg.key) return null;
 
-  let photoKey: string | null = null;
+  let photoKey: string | null = whatsappPhotoKey(opciones.photoUrlHint);
 
   // 1) Evolution v2: Contact usa `remoteJid` (y `id` es cuid en Prisma)
   for (const where of [{ remoteJid: clave }, { id: clave }]) {
@@ -374,7 +374,16 @@ async function resolverLidATelefono(
     }
   }
 
-  // 2) fetchProfile en Evolution v2 (a veces devuelve `wuid` con @s.whatsapp.net)
+  // 2) Cruce por ID único de foto en Evolution (@s.whatsapp.net): 1 sola consulta cacheada 10 min
+  if (photoKey) {
+    const telEvo = await buscarTelefonoPorFotoEnEvo(photoKey);
+    if (telEvo) {
+      cacheLidTelefono.set(clave, { telefono: telEvo, expira: Date.now() + 15 * 60_000 });
+      return telEvo;
+    }
+  }
+
+  // 3) fetchProfile en Evolution v2 (a veces devuelve `wuid` con @s.whatsapp.net)
   const rProf = await evoFetch(
     `/chat/fetchProfile/${encodeURIComponent(cfg.instance)}`,
     { method: "POST", body: JSON.stringify({ number: clave }) },
@@ -389,7 +398,7 @@ async function resolverLidATelefono(
     }
   }
 
-  // 3) whatsappNumbers en Evolution v2.3.8+ (por si resuelve @lid → jid real)
+  // 4) whatsappNumbers en Evolution v2.3.8+ (por si resuelve @lid → jid real)
   const rWaNum = await evoFetch(
     `/chat/whatsappNumbers/${encodeURIComponent(cfg.instance)}`,
     { method: "POST", body: JSON.stringify({ numbers: [clave] }) },
@@ -406,7 +415,7 @@ async function resolverLidATelefono(
     }
   }
 
-  // 4) Mensajes del mismo chat en Evolution (alguno puede traer remoteJidAlt/senderPn)
+  // 5) Mensajes del mismo chat en Evolution (alguno puede traer remoteJidAlt/senderPn)
   if (!opciones.omitirMensajes) {
     const rMsgs = await evoFetch(
       `/chat/findMessages/${encodeURIComponent(cfg.instance)}`,
@@ -427,24 +436,24 @@ async function resolverLidATelefono(
     }
   }
 
-  // 5) Chatwoot (si Evolution le sincronizó este @lid con teléfono real)
+  // 6) Chatwoot (si Evolution le sincronizó este @lid con teléfono real)
   const telCw = await buscarTelefonoLidEnChatwoot(clave);
   if (telCw) {
     cacheLidTelefono.set(clave, { telefono: telCw, expira: Date.now() + 15 * 60_000 });
     return telCw;
   }
 
-  // 6) Cruce único por ID de foto de perfil de WhatsApp (si ya existía con @s.whatsapp.net)
+  // 7) Respaldo por ID de foto en Supabase (solo si Evolution no tuvo contacto @s.whatsapp.net)
   if (photoKey) {
+    const telEvo2 = await buscarTelefonoPorFotoEnEvo(photoKey);
+    if (telEvo2) {
+      cacheLidTelefono.set(clave, { telefono: telEvo2, expira: Date.now() + 15 * 60_000 });
+      return telEvo2;
+    }
     const telSb = await buscarTelefonoPorFotoEnSupabase(photoKey);
     if (telSb) {
       cacheLidTelefono.set(clave, { telefono: telSb, expira: Date.now() + 15 * 60_000 });
       return telSb;
-    }
-    const telEvo = await buscarTelefonoPorFotoEnEvo(photoKey);
-    if (telEvo) {
-      cacheLidTelefono.set(clave, { telefono: telEvo, expira: Date.now() + 15 * 60_000 });
-      return telEvo;
     }
   }
 
@@ -1612,9 +1621,12 @@ export async function sincronizarEvolutionDirecto(opciones: {
         const hit = cacheLidTelefono.get(jid);
         if (hit && hit.expira > ahora) {
           telReal = hit.telefono;
-        } else if (lidConsultas < 12 && Date.now() < deadline) {
+        } else if (lidConsultas < 25 && Date.now() < deadline) {
           lidConsultas += 1;
-          telReal = await resolverLidATelefono(jid, { omitirMensajes: true });
+          telReal = await resolverLidATelefono(jid, {
+            omitirMensajes: true,
+            photoUrlHint: c?.profilePicUrl || null,
+          });
         }
       }
 

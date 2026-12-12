@@ -256,6 +256,7 @@ global.fetch = async (url, init = {}) => {
         const waIn = u.searchParams.get("whatsapp_message_id");
         const urlFilter = u.searchParams.get("url_archivo");
         const creadoFilters = u.searchParams.getAll("creado_en");
+        const orFilter = u.searchParams.get("or");
         let rows = db.mensajes.filter((m) => !convId || m.conversacion_id === convId);
         for (const cf of creadoFilters) {
           if (cf.startsWith("gte.")) {
@@ -264,6 +265,21 @@ global.fetch = async (url, init = {}) => {
           } else if (cf.startsWith("lte.")) {
             const maxMs = Date.parse(cf.slice(4)) || Infinity;
             rows = rows.filter((m) => (Date.parse(m.creado_en) || 0) <= maxMs);
+          }
+        }
+        if (orFilter) {
+          const decoded = decodeURIComponent(orFilter);
+          const ventanas = [];
+          const re = /creado_en\.gte\.([^,)]+),creado_en\.lte\.([^,)]+)/g;
+          let m;
+          while ((m = re.exec(decoded))) {
+            ventanas.push([Date.parse(m[1]) || 0, Date.parse(m[2]) || Infinity]);
+          }
+          if (ventanas.length > 0) {
+            rows = rows.filter((r) => {
+              const t = Date.parse(r.creado_en) || 0;
+              return ventanas.some(([a, b]) => t >= a && t <= b);
+            });
           }
         }
         if (waIn?.startsWith("in.(")) {
@@ -616,6 +632,31 @@ async function correr() {
   const convsIvamor = db.conversaciones.filter((c) => c.cliente_id === "cli-ivamor").map((c) => c.id);
   assert.ok(db.mensajes.some((m) => convsIvamor.includes(m.conversacion_id) && m.whatsapp_message_id === "WA-HUELLA-2"));
   console.log("✅ 16. @lid con pushName 'Você' sin foto se vincula por huella de mensajes al cliente real (+595986539036)");
+
+  // 17) @lid sin número real nunca guarda 'WhatsApp 544433' en telefono_display y limpia filas viejas contaminadas
+  db.clientes.push({
+    id: "cli-viejo-544433",
+    telefono: "77766655544433@lid",
+    telefono_display: "WhatsApp 544433",
+    nombre: "Você",
+    foto_url: null,
+  });
+  const r17 = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: { id: "WA-CLEAN-544433", remoteJid: "77766655544433@lid", fromMe: false },
+      message: { conversation: "Hola prueba limpieza" },
+      messageTimestamp: Math.floor(Date.now() / 1000) + 200,
+      pushName: "Você",
+    },
+  });
+  assert.equal(r17.mensajes_nuevos, 1);
+  const cliLimpio = db.clientes.find((c) => c.telefono === "77766655544433@lid");
+  assert.ok(cliLimpio);
+  assert.equal(cliLimpio.telefono_display, null);
+  assert.equal(cliLimpio.nombre, "Cliente WhatsApp");
+  console.log("✅ 17. @lid sin número limpia telefono_display 'WhatsApp 544433' (nunca +544433) y nombre 'Você'");
 
   console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
 }

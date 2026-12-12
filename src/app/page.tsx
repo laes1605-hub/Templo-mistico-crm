@@ -1141,11 +1141,13 @@ export default function CRMApp() {
     const s = String(raw).trim();
     if (!s) return "";
     if (s.toLowerCase().includes("@lid")) return "";
-    const tieneMas = s.startsWith("+");
-    let digitos = s.replace(/\D/g, "");
+    const sinJid = s.replace(/@(s\.whatsapp\.net|c\.us)$/i, "");
+    if (/[a-z]/i.test(sinJid)) return "";
+    const tieneMas = sinJid.startsWith("+");
+    let digitos = sinJid.replace(/\D/g, "");
     if (!digitos) return "";
     if (!tieneMas) digitos = digitos.replace(/^0+/, ""); // quita prefijo 00 internacional o 0 local
-    if (!digitos) return "";
+    if (digitos.length < 8 || digitos.length > 15) return "";
     return `+${digitos}`;
   }
 

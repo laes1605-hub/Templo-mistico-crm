@@ -475,19 +475,47 @@ function esContenidoAptoParaHuella(contenidoNorm: string): boolean {
 async function buscarTelefonoPorHuellaDeMensajes(
   mensajes: Array<{ contenido?: string; creado_en?: string }>
 ): Promise<string | null> {
-  const candidatos = mensajes
+  const todos = mensajes
     .map((m) => ({
       texto: normalizarTextoHuella(m.contenido),
       ts: Date.parse(String(m.creado_en || "")) || 0,
     }))
-    .filter((m) => m.ts > 0 && esContenidoAptoParaHuella(m.texto))
-    .slice(-8);
-  if (candidatos.length === 0) return null;
+    .filter((m) => m.ts > 0 && esContenidoAptoParaHuella(m.texto));
+  if (todos.length === 0) return null;
+
+  // Tomar hasta 16 candidatos repartidos (más antiguos + más recientes) para no
+  // depender solo de los últimos 8 mensajes si hubo audios o mensajes solo en Evolution.
+  const candidatos =
+    todos.length <= 16
+      ? todos
+      : [...todos.slice(0, 6), ...todos.slice(Math.floor(todos.length / 2) - 2, Math.floor(todos.length / 2) + 2), ...todos.slice(-6)];
 
   const minMs = Math.min(...candidatos.map((c) => c.ts)) - 120_000;
   const maxMs = Math.max(...candidatos.map((c) => c.ts)) + 120_000;
+  let queryFiltro: string;
+  if (maxMs - minMs <= 6 * 3600_000) {
+    queryFiltro = `creado_en=gte.${encodeURIComponent(new Date(minMs).toISOString())}&creado_en=lte.${encodeURIComponent(new Date(maxMs).toISOString())}`;
+  } else {
+    // Agrupar en hasta 6 ventanas compactas de ±120 s para cubrir días/semanas en 1 consulta
+    const ordenados = [...candidatos].sort((a, b) => a.ts - b.ts);
+    const ventanas: Array<{ gte: number; lte: number }> = [];
+    for (const c of ordenados) {
+      const ult = ventanas[ventanas.length - 1];
+      if (ult && c.ts - 120_000 <= ult.lte) {
+        ult.lte = Math.max(ult.lte, c.ts + 120_000);
+      } else {
+        ventanas.push({ gte: c.ts - 120_000, lte: c.ts + 120_000 });
+      }
+    }
+    const seleccion = ventanas.slice(-6);
+    const partes = seleccion.map(
+      (v) => `and(creado_en.gte.${new Date(v.gte).toISOString()},creado_en.lte.${new Date(v.lte).toISOString()})`
+    );
+    queryFiltro = `or=(${encodeURIComponent(partes.join(","))})`;
+  }
+
   const rMsgs = await sbFetch(
-    `/mensajes?creado_en=gte.${encodeURIComponent(new Date(minMs).toISOString())}&creado_en=lte.${encodeURIComponent(new Date(maxMs).toISOString())}&select=conversacion_id,contenido,creado_en&limit=250`
+    `/mensajes?${queryFiltro}&select=conversacion_id,contenido,creado_en&limit=250`
   );
   if (!rMsgs.ok || !Array.isArray(rMsgs.json) || rMsgs.json.length === 0) return null;
 
@@ -1053,12 +1081,19 @@ async function asegurarClienteYConversacion(opts: {
   let clienteId: string | null = null;
   let clienteExistente: any = null;
   const busq = await sbFetch(
-    `/clientes?telefono=eq.${encodeURIComponent(opts.telefono)}&select=id,nombre,nombre_manual,foto_url&limit=1`
+    `/clientes?telefono=eq.${encodeURIComponent(opts.telefono)}&select=id,nombre,nombre_manual,foto_url,telefono_display&limit=1`
   );
   if (busq.ok && Array.isArray(busq.json) && busq.json.length > 0) {
     clienteExistente = busq.json[0];
     clienteId = clienteExistente.id;
   }
+
+  const displayReal =
+    !opts.telefono.toLowerCase().endsWith("@lid") &&
+    !/[a-z]/i.test(String(opts.display || "").trim()) &&
+    pareceTelefonoReal(opts.display)
+      ? normalizarTelefono(opts.display)
+      : null;
 
   // Si antes se guardó temporalmente bajo @lid y ahora ya conocemos el teléfono real,
   // reutilizar o fusionar esa ficha temporal para no duplicar la conversación.
@@ -1068,7 +1103,7 @@ async function asegurarClienteYConversacion(opts: {
     !opts.telefono.toLowerCase().endsWith("@lid")
   ) {
     const rTemp = await sbFetch(
-      `/clientes?telefono=eq.${encodeURIComponent(opts.lidJid)}&select=id,nombre,nombre_manual,foto_url&limit=1`
+      `/clientes?telefono=eq.${encodeURIComponent(opts.lidJid)}&select=id,nombre,nombre_manual,foto_url,telefono_display&limit=1`
     );
     const cliTemp = rTemp.ok && Array.isArray(rTemp.json) ? rTemp.json[0] : null;
     if (cliTemp?.id && cliTemp.id !== clienteId) {
@@ -1076,7 +1111,7 @@ async function asegurarClienteYConversacion(opts: {
         // Promover el cliente temporal al teléfono real
         const promo = await depurar("clientes", {
           telefono: opts.telefono,
-          telefono_display: opts.display,
+          telefono_display: displayReal || opts.telefono,
           actualizado_en: new Date().toISOString(),
         });
         const updCli = await sbFetch(`/clientes?id=eq.${cliTemp.id}`, {
@@ -1125,7 +1160,7 @@ async function asegurarClienteYConversacion(opts: {
       : "Cliente WhatsApp";
     const nuevoCli = await depurar("clientes", {
       telefono: opts.telefono,
-      telefono_display: opts.display,
+      telefono_display: displayReal,
       nombre: nombreInicial,
       foto_url: opts.fotoUrl,
       estado: "nuevo_lead",
@@ -1146,7 +1181,7 @@ async function asegurarClienteYConversacion(opts: {
         clienteId = rebusq.json[0].id;
       }
     }
-  } else if (opts.esEntrante || opts.pushNameConfiable || opts.fotoUrl) {
+  } else {
     const cambios: Record<string, any> = {};
     const nombreActual = String(clienteExistente?.nombre || "").trim();
     const tieneManual = Boolean(String(clienteExistente?.nombre_manual || "").trim());
@@ -1156,6 +1191,12 @@ async function asegurarClienteYConversacion(opts: {
       esNombrePropioInvalido(nombreActual)
     ) {
       cambios.nombre = String(pushLimpio);
+    } else if (!tieneManual && nombreActual && nombreActual !== "Cliente WhatsApp" && esNombrePropioInvalido(nombreActual)) {
+      cambios.nombre = "Cliente WhatsApp";
+    }
+    const dispActual = String(clienteExistente?.telefono_display || "").trim();
+    if (dispActual && (/[a-z]/i.test(dispActual) || !pareceTelefonoReal(dispActual))) {
+      cambios.telefono_display = displayReal;
     }
     if (opts.fotoUrl && !clienteExistente?.foto_url) {
       cambios.foto_url = opts.fotoUrl;
@@ -1719,7 +1760,10 @@ export async function sincronizarEvolutionDirecto(opciones: {
       let totalMensajesVistos = 0;
 
       const procesarJidPuntual = async (jid: string) => {
-        const items = await traerMensajesChatEvo(jid, opciones.completa ? 60 : 30);
+        const cantMsgs = jid.toLowerCase().endsWith("@lid")
+          ? (opciones.completa ? 100 : 60)
+          : (opciones.completa ? 60 : 30);
+        const items = await traerMensajesChatEvo(jid, cantMsgs);
         const mapeados: MensajeEvoMapeado[] = [];
         let pushName: string | null = null;
         let esEntrante = false;

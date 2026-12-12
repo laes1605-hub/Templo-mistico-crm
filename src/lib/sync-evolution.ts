@@ -272,6 +272,64 @@ async function buscarTelefonoLidEnChatwoot(lidJid: string): Promise<string | nul
   return null;
 }
 
+function whatsappPhotoKey(url: unknown): string | null {
+  if (!url) return null;
+  const s = String(url).trim();
+  const m = /\/([0-9]+_[0-9]+_[0-9]+_n\.[a-z0-9]+)(?:\?|$)/i.exec(s);
+  return m ? m[1] : null;
+}
+
+let cacheContactosEvo: { expira: number; porFoto: Map<string, string[]> } | null = null;
+
+async function buscarTelefonoPorFotoEnEvo(photoKey: string): Promise<string | null> {
+  if (!photoKey) return null;
+  const cfg = evolutionConfig();
+  if (!cfg.key) return null;
+
+  if (!cacheContactosEvo || cacheContactosEvo.expira <= Date.now()) {
+    const porFoto = new Map<string, string[]>();
+    const r = await evoFetch(
+      `/chat/findContacts/${encodeURIComponent(cfg.instance)}`,
+      { method: "POST", body: JSON.stringify({}) },
+      8000
+    );
+    const lista: any[] = Array.isArray(r.json)
+      ? r.json
+      : Array.isArray(r.json?.contacts)
+        ? r.json.contacts
+        : Array.isArray(r.json?.data)
+          ? r.json.data
+          : [];
+    for (const c of lista) {
+      const tel = extraerTelefonoDeObjetoEvo(c);
+      const key = whatsappPhotoKey(c?.profilePicUrl || c?.picture);
+      if (!tel || !key) continue;
+      const arr = porFoto.get(key) || [];
+      if (!arr.includes(tel)) arr.push(tel);
+      porFoto.set(key, arr);
+    }
+    cacheContactosEvo = { expira: Date.now() + 10 * 60_000, porFoto };
+  }
+
+  const hits = cacheContactosEvo.porFoto.get(photoKey) || [];
+  return hits.length === 1 ? hits[0] : null;
+}
+
+async function buscarTelefonoPorFotoEnSupabase(photoKey: string): Promise<string | null> {
+  if (!photoKey) return null;
+  const r = await sbFetch(
+    `/clientes?foto_url=ilike.${encodeURIComponent(`*${photoKey}*`)}&select=telefono&limit=5`
+  );
+  if (!r.ok || !Array.isArray(r.json)) return null;
+  const reales = new Set<string>();
+  for (const row of r.json) {
+    const t = String(row?.telefono || "").trim();
+    if (!t || t.toLowerCase().endsWith("@lid")) continue;
+    if (pareceTelefonoReal(t)) reales.add(normalizarTelefono(t));
+  }
+  return reales.size === 1 ? Array.from(reales)[0] : null;
+}
+
 async function resolverLidATelefono(
   lidJid: string,
   opciones: { omitirMensajes?: boolean } = {}
@@ -283,6 +341,8 @@ async function resolverLidATelefono(
 
   const cfg = evolutionConfig();
   if (!cfg.key) return null;
+
+  let photoKey: string | null = null;
 
   // 1) Evolution v2: Contact usa `remoteJid` (y `id` es cuid en Prisma)
   for (const where of [{ remoteJid: clave }, { id: clave }]) {
@@ -299,6 +359,7 @@ async function resolverLidATelefono(
           ? r.json.data
           : [];
     for (const c of lista) {
+      if (!photoKey) photoKey = whatsappPhotoKey(c?.profilePicUrl || c?.picture);
       const tel = extraerTelefonoDeObjetoEvo(c);
       if (tel) {
         cacheLidTelefono.set(clave, { telefono: tel, expira: Date.now() + 15 * 60_000 });
@@ -314,6 +375,7 @@ async function resolverLidATelefono(
     4000
   );
   if (rProf.ok && rProf.json) {
+    if (!photoKey) photoKey = whatsappPhotoKey(rProf.json?.picture || rProf.json?.profilePicUrl);
     const tel = extraerTelefonoDeObjetoEvo(rProf.json);
     if (tel) {
       cacheLidTelefono.set(clave, { telefono: tel, expira: Date.now() + 15 * 60_000 });
@@ -321,7 +383,24 @@ async function resolverLidATelefono(
     }
   }
 
-  // 3) Mensajes del mismo chat en Evolution (alguno puede traer remoteJidAlt/senderPn)
+  // 3) whatsappNumbers en Evolution v2.3.8+ (por si resuelve @lid → jid real)
+  const rWaNum = await evoFetch(
+    `/chat/whatsappNumbers/${encodeURIComponent(cfg.instance)}`,
+    { method: "POST", body: JSON.stringify({ numbers: [clave] }) },
+    4000
+  );
+  if (rWaNum.ok && rWaNum.json) {
+    const lista = Array.isArray(rWaNum.json) ? rWaNum.json : [rWaNum.json];
+    for (const item of lista) {
+      const tel = extraerTelefonoDeObjetoEvo({ ...item, remoteJid: item?.jid || item?.remoteJid });
+      if (tel && soloDigitos(tel) !== soloDigitos(clave)) {
+        cacheLidTelefono.set(clave, { telefono: tel, expira: Date.now() + 15 * 60_000 });
+        return tel;
+      }
+    }
+  }
+
+  // 4) Mensajes del mismo chat en Evolution (alguno puede traer remoteJidAlt/senderPn)
   if (!opciones.omitirMensajes) {
     const rMsgs = await evoFetch(
       `/chat/findMessages/${encodeURIComponent(cfg.instance)}`,
@@ -342,11 +421,25 @@ async function resolverLidATelefono(
     }
   }
 
-  // 4) Chatwoot (si Evolution le sincronizó este @lid con teléfono real)
+  // 5) Chatwoot (si Evolution le sincronizó este @lid con teléfono real)
   const telCw = await buscarTelefonoLidEnChatwoot(clave);
   if (telCw) {
     cacheLidTelefono.set(clave, { telefono: telCw, expira: Date.now() + 15 * 60_000 });
     return telCw;
+  }
+
+  // 6) Cruce único por ID de foto de perfil de WhatsApp (si ya existía con @s.whatsapp.net)
+  if (photoKey) {
+    const telSb = await buscarTelefonoPorFotoEnSupabase(photoKey);
+    if (telSb) {
+      cacheLidTelefono.set(clave, { telefono: telSb, expira: Date.now() + 15 * 60_000 });
+      return telSb;
+    }
+    const telEvo = await buscarTelefonoPorFotoEnEvo(photoKey);
+    if (telEvo) {
+      cacheLidTelefono.set(clave, { telefono: telEvo, expira: Date.now() + 15 * 60_000 });
+      return telEvo;
+    }
   }
 
   cacheLidTelefono.set(clave, { telefono: null, expira: Date.now() + 3 * 60_000 });
@@ -715,6 +808,7 @@ async function asegurarClienteYConversacion(opts: {
   esEntrante: boolean;
   resumen: string;
   fechaIso: string;
+  lidJid?: string | null;
 }): Promise<ConvSb | null> {
   // 1) Buscar o crear cliente por teléfono
   let clienteId: string | null = null;
@@ -725,6 +819,62 @@ async function asegurarClienteYConversacion(opts: {
   if (busq.ok && Array.isArray(busq.json) && busq.json.length > 0) {
     clienteExistente = busq.json[0];
     clienteId = clienteExistente.id;
+  }
+
+  // Si antes se guardó temporalmente bajo @lid y ahora ya conocemos el teléfono real,
+  // reutilizar o fusionar esa ficha temporal para no duplicar la conversación.
+  if (
+    opts.lidJid &&
+    opts.lidJid.toLowerCase().endsWith("@lid") &&
+    !opts.telefono.toLowerCase().endsWith("@lid")
+  ) {
+    const rTemp = await sbFetch(
+      `/clientes?telefono=eq.${encodeURIComponent(opts.lidJid)}&select=id,nombre,nombre_manual,foto_url&limit=1`
+    );
+    const cliTemp = rTemp.ok && Array.isArray(rTemp.json) ? rTemp.json[0] : null;
+    if (cliTemp?.id && cliTemp.id !== clienteId) {
+      if (!clienteId) {
+        // Promover el cliente temporal al teléfono real
+        const promo = await depurar("clientes", {
+          telefono: opts.telefono,
+          telefono_display: opts.display,
+          actualizado_en: new Date().toISOString(),
+        });
+        const updCli = await sbFetch(`/clientes?id=eq.${cliTemp.id}`, {
+          method: "PATCH",
+          headers: { Prefer: "return=minimal" },
+          body: JSON.stringify(promo),
+        });
+        if (updCli.ok) {
+          await sbFetch(`/conversaciones?cliente_id=eq.${cliTemp.id}`, {
+            method: "PATCH",
+            headers: { Prefer: "return=minimal" },
+            body: JSON.stringify(
+              await depurar("conversaciones", {
+                numero_whatsapp: opts.telefono,
+                actualizado_en: new Date().toISOString(),
+              })
+            ),
+          });
+          clienteId = cliTemp.id;
+          clienteExistente = cliTemp;
+        }
+      } else {
+        // Ya existía el cliente real: mover conversaciones del temporal al real
+        await sbFetch(`/conversaciones?cliente_id=eq.${cliTemp.id}`, {
+          method: "PATCH",
+          headers: { Prefer: "return=minimal" },
+          body: JSON.stringify(
+            await depurar("conversaciones", {
+              cliente_id: clienteId,
+              numero_whatsapp: opts.telefono,
+              actualizado_en: new Date().toISOString(),
+            })
+          ),
+        });
+        await sbFetch(`/clientes?id=eq.${cliTemp.id}`, { method: "DELETE" });
+      }
+    }
   }
 
   if (!clienteId) {
@@ -1113,6 +1263,7 @@ export async function procesarWebhookEvolution(body: any): Promise<ResultadoSync
         {
           telefono: string;
           display: string;
+          lidJid: string | null;
           pushName: string | null;
           esEntrante: boolean;
           mensajes: MensajeEvoMapeado[];
@@ -1130,15 +1281,18 @@ export async function procesarWebhookEvolution(body: any): Promise<ResultadoSync
 
         const actual = porTelefono.get(infoTel.telefono);
         const pushName = item?.pushName ? String(item.pushName) : null;
+        const lidJid = infoTel.jid.toLowerCase().endsWith("@lid") ? infoTel.jid : null;
         if (!actual) {
           porTelefono.set(infoTel.telefono, {
             telefono: infoTel.telefono,
             display: infoTel.display,
+            lidJid,
             pushName: mapeado.tipo === "recibido" ? pushName : null,
             esEntrante: mapeado.tipo === "recibido",
             mensajes: [mapeado],
           });
         } else {
+          if (!actual.lidJid && lidJid) actual.lidJid = lidJid;
           actual.mensajes.push(mapeado);
           if (mapeado.tipo === "recibido") {
             actual.esEntrante = true;
@@ -1161,6 +1315,7 @@ export async function procesarWebhookEvolution(body: any): Promise<ResultadoSync
           esEntrante: grupo.esEntrante,
           resumen: resumenParaLista(ultimo),
           fechaIso: ultimo.creado_en,
+          lidJid: grupo.lidJid,
         });
         if (!conv) {
           res.errores.push(`No se pudo garantizar la conversación para ${grupo.telefono}`);
@@ -1336,6 +1491,7 @@ export async function sincronizarEvolutionDirecto(opciones: {
           esEntrante,
           resumen: resumenParaLista(ultimo),
           fechaIso: ultimo.creado_en,
+          lidJid: jid.toLowerCase().endsWith("@lid") ? jid : null,
         });
         if (conv) {
           await sincronizarMensajesDeConv(conv, mapeados, res);
@@ -1494,6 +1650,7 @@ export async function sincronizarEvolutionDirecto(opciones: {
         esEntrante,
         resumen: resumenParaLista(ultimo),
         fechaIso: ultimo.creado_en,
+        lidJid: jid.toLowerCase().endsWith("@lid") ? jid : null,
       });
       if (!conv) continue;
 
@@ -1528,7 +1685,8 @@ export async function diagnosticoEvolution() {
     };
   }
 
-  const [estado, rWebhook, rChats, rMsgs] = await Promise.all([
+  const [rRoot, estado, rWebhook, rChats, rMsgs] = await Promise.all([
+    evoFetch(`/`, {}, 5000),
     consultarEstadoEvolution(),
     evoFetch(`/webhook/find/${encodeURIComponent(cfg.instance)}`, {}, 8000),
     evoFetch(
@@ -1585,7 +1743,7 @@ export async function diagnosticoEvolution() {
   const primerLid = chatsTop10.find((c) => String(c.remoteJid || "").endsWith("@lid"))?.remoteJid;
   let lidProbe: any = null;
   if (primerLid) {
-    const [rContRemote, rProf, rLidMsgs] = await Promise.all([
+    const [rContRemote, rProf, rWaNum, rLidMsgs] = await Promise.all([
       evoFetch(
         `/chat/findContacts/${encodeURIComponent(cfg.instance)}`,
         { method: "POST", body: JSON.stringify({ where: { remoteJid: primerLid } }) },
@@ -1594,6 +1752,11 @@ export async function diagnosticoEvolution() {
       evoFetch(
         `/chat/fetchProfile/${encodeURIComponent(cfg.instance)}`,
         { method: "POST", body: JSON.stringify({ number: primerLid }) },
+        5000
+      ),
+      evoFetch(
+        `/chat/whatsappNumbers/${encodeURIComponent(cfg.instance)}`,
+        { method: "POST", body: JSON.stringify({ numbers: [primerLid] }) },
         5000
       ),
       evoFetch(
@@ -1606,6 +1769,7 @@ export async function diagnosticoEvolution() {
       lid: primerLid,
       findContacts_remoteJid: rContRemote.ok ? rContRemote.json : { status: rContRemote.status },
       fetchProfile: rProf.ok ? rProf.json : { status: rProf.status },
+      whatsappNumbers: rWaNum.ok ? rWaNum.json : { status: rWaNum.status },
       findMessages_sample_keys: extraerListaMensajesEvo(rLidMsgs.json)
         .slice(0, 3)
         .map((m) => ({
@@ -1628,6 +1792,7 @@ export async function diagnosticoEvolution() {
     ok: true,
     instance: cfg.instance,
     url: cfg.url,
+    evo_version: rRoot.ok ? rRoot.json?.version || rRoot.json : null,
     webhook_secret_configurado: Boolean((process.env.EVOLUTION_WEBHOOK_SECRET || "").trim()),
     estado,
     webhook: webhookSanitizado,

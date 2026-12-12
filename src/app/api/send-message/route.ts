@@ -180,6 +180,7 @@ export async function POST(req: Request) {
     let envioAudioVia: "meta_direct" | "chatwoot" | "evolution" | null = null;
     let evolutionIsPtt = false;
     let audioReason: string | null = null;
+    let whatsappMessageId: string | null = null;
 
     if (cuentaDestino === "meta_business") {
       if (!chatwootToken) {
@@ -343,10 +344,11 @@ export async function POST(req: Request) {
           }
         }
 
+        const evoInstance = (process.env.EVOLUTION_INSTANCE || "personal").trim();
         const sent = await sendEvolutionVoiceNote({
           evoUrl,
           evoKey,
-          instance: "personal",
+          instance: evoInstance,
           number: cleanNumber,
           bytes,
           mime: audioMime,
@@ -357,6 +359,7 @@ export async function POST(req: Request) {
             error: `WhatsApp Personal no aceptó el audio (${sent.status}). ${sent.detail}`,
           }, { status: 502 });
         }
+        whatsappMessageId = sent.whatsappMessageId || null;
         envioAudioVia = "evolution";
         evolutionIsPtt = sent.ptt;
         if (!sent.ptt) {
@@ -364,10 +367,11 @@ export async function POST(req: Request) {
           console.warn("[send-message] Evolution aceptó el audio por sendMedia (no PTT):", sent.detail);
         }
       } else if (pureBase64) {
+        const evoInstance = (process.env.EVOLUTION_INSTANCE || "personal").trim();
         let mediatype = "document";
         if (tipoGuardado === "imagen") { mediatype = "image"; }
         else if (tipoGuardado === "video") { mediatype = "video"; }
-        const response = await fetch(`${evoUrl}/message/sendMedia/personal`, {
+        const response = await fetch(`${evoUrl}/message/sendMedia/${evoInstance}`, {
           method: "POST",
           headers: { "Content-Type": "application/json", apikey: evoKey },
           body: JSON.stringify({
@@ -384,8 +388,11 @@ export async function POST(req: Request) {
           console.error("Evolution rejected outgoing media:", response.status, detail);
           return NextResponse.json({ error: `WhatsApp Personal no aceptó el mensaje (${response.status}). ${detail}` }, { status: 502 });
         }
+        const evoJson = await response.json().catch(() => null);
+        whatsappMessageId = evoJson?.key?.id || evoJson?.data?.key?.id || null;
       } else {
-        const response = await fetch(`${evoUrl}/message/sendText/personal`, {
+        const evoInstance = (process.env.EVOLUTION_INSTANCE || "personal").trim();
+        const response = await fetch(`${evoUrl}/message/sendText/${evoInstance}`, {
           method: "POST",
           headers: { "Content-Type": "application/json", apikey: evoKey },
           body: JSON.stringify({ number: cleanNumber, text: texto || "" }),
@@ -395,6 +402,8 @@ export async function POST(req: Request) {
           console.error("Evolution rejected outgoing message:", response.status, detail);
           return NextResponse.json({ error: `WhatsApp Personal no aceptó el mensaje (${response.status}). ${detail}` }, { status: 502 });
         }
+        const evoJson = await response.json().catch(() => null);
+        whatsappMessageId = evoJson?.key?.id || evoJson?.data?.key?.id || null;
       }
     }
 
@@ -412,17 +421,23 @@ export async function POST(req: Request) {
           : safeFileName(fileName, mime);
         urlArchivoFinal = await dataUriAStorage(storedFileBase64, nombreBaseAdjunto);
       }
-      const { error: messageError } = await supabase.from("mensajes").insert([
-        {
-          conversacion_id: conversacionId,
-          tipo: "enviado",
-          contenido: contenidoFinal,
-          tipo_contenido: tipoGuardado,
-          url_archivo: urlArchivoFinal,
-          creado_en: new Date().toISOString()
-        }
-      ]);
-      if (messageError) console.error("Could not save outgoing message:", messageError.message);
+      const mensajeFila: Record<string, any> = {
+        conversacion_id: conversacionId,
+        tipo: "enviado",
+        contenido: contenidoFinal,
+        tipo_contenido: tipoGuardado,
+        url_archivo: urlArchivoFinal,
+        creado_en: new Date().toISOString(),
+        ...(whatsappMessageId ? { whatsapp_message_id: String(whatsappMessageId) } : {}),
+      };
+      let { error: messageError } = await supabase.from("mensajes").insert([mensajeFila]);
+      if (messageError && whatsappMessageId && /whatsapp_message_id|column/i.test(messageError.message || "")) {
+        delete mensajeFila.whatsapp_message_id;
+        ({ error: messageError } = await supabase.from("mensajes").insert([mensajeFila]));
+      }
+      if (messageError && !/duplicate key|23505/i.test(messageError.message || "")) {
+        console.error("Could not save outgoing message:", messageError.message);
+      }
 
       const resumenUltimo =
         tipoGuardado === "audio" ? "🎤 Nota de voz"

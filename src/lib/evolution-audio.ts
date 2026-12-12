@@ -7,10 +7,20 @@
  */
 
 export type EvolutionAudioResult =
-  | { ok: true; via: "evolution"; ptt: boolean; detail?: string }
+  | { ok: true; via: "evolution"; ptt: boolean; detail?: string; whatsappMessageId?: string | null }
   | { ok: false; status: number; detail: string };
 
 type EvolutionResponse = { ok: boolean; status: number; text: string };
+
+function extraerKeyId(text: string): string | null {
+  try {
+    const json = text ? JSON.parse(text) : null;
+    const id = json?.key?.id || json?.data?.key?.id || json?.id || null;
+    return id ? String(id) : null;
+  } catch {
+    return null;
+  }
+}
 
 const fetchEvolution = async (
   url: string,
@@ -150,7 +160,7 @@ export async function sendEvolutionVoiceNote(opts: {
       body: JSON.stringify(candidate.body),
     });
     if (result.ok) {
-      return { ok: true, via: "evolution", ptt: candidate.ptt, detail: candidate.label };
+      return { ok: true, via: "evolution", ptt: candidate.ptt, detail: candidate.label, whatsappMessageId: extraerKeyId(result.text) };
     }
     failures.push(`${candidate.label}: HTTP ${result.status} ${short(result.text)}`);
     console.error(`[evolution-audio] ${failures[failures.length - 1]}`);
@@ -162,7 +172,7 @@ export async function sendEvolutionVoiceNote(opts: {
         body: JSON.stringify(candidate.body),
       });
       if (retry.ok) {
-        return { ok: true, via: "evolution", ptt: candidate.ptt, detail: `${candidate.label}-retry` };
+        return { ok: true, via: "evolution", ptt: candidate.ptt, detail: `${candidate.label}-retry`, whatsappMessageId: extraerKeyId(retry.text) };
       }
       return {
         ok: false,

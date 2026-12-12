@@ -100,8 +100,26 @@ global.fetch = async (url, init = {}) => {
         return new Response(
           JSON.stringify([
             {
+              id: "cm6a7b105510419xyz",
+              remoteJid: "44455566677788@lid",
+              profilePicUrl: "https://pps.whatsapp.net/v/t61.24694-24/609363080_1488644643262855_560873053281366337_n.jpg?oh=abc&oe=def",
+            },
+            {
+              id: "cm999realcontact01",
               remoteJid: "573228889900@s.whatsapp.net",
               profilePicUrl: "https://pps.whatsapp.net/v/t61.24694-24/999999999_1111111111111111_222222222222222222_n.jpg?oh=abc&oe=def",
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (where.remoteJid === "44455566677788@lid") {
+        return new Response(
+          JSON.stringify([
+            {
+              id: "cm6a7b105510419xyz",
+              remoteJid: "44455566677788@lid",
+              profilePicUrl: "https://pps.whatsapp.net/v/t61.24694-24/609363080_1488644643262855_560873053281366337_n.jpg?oh=xyz&oe=uvw",
             },
           ]),
           { status: 200 }
@@ -467,6 +485,22 @@ async function correr() {
   assert.equal(r12.mensajes_nuevos, 1);
   assert.ok(db.clientes.some((c) => c.telefono === "+573228889900"));
   console.log("✅ 12. Cruce por ID único de foto de perfil resuelve @lid al teléfono real");
+
+  // 13) CUID de Prisma en Contact.id con muchos dígitos NUNCA se convierte en teléfono falso (+67105510419)
+  const r13 = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: { id: "WA-CUID-GUARD-1", remoteJid: "44455566677788@lid", fromMe: false },
+      message: { conversation: "Prueba CUID" },
+      messageTimestamp: Math.floor(Date.now() / 1000) + 50,
+      pushName: "Prueba CUID",
+    },
+  });
+  assert.equal(r13.mensajes_nuevos, 1);
+  assert.ok(!db.clientes.some((c) => c.telefono === "+67105510419"));
+  assert.ok(db.clientes.some((c) => c.telefono === "44455566677788@lid"));
+  console.log("✅ 13. CUID alfanumérico de Evolution jamás se interpreta como número de teléfono");
 
   console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
 }

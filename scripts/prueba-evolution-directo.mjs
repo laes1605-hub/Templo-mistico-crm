@@ -73,6 +73,7 @@ const evoMessagesByJid = new Map([
 ]);
 
 let mediaDownloadCalls = 0;
+const evoProfileByJid = new Map();
 
 global.fetch = async (url, init = {}) => {
   const u = new URL(String(url));
@@ -148,7 +149,12 @@ global.fetch = async (url, init = {}) => {
       }
       return new Response(JSON.stringify([]), { status: 200 });
     }
-    if (u.pathname === "/chat/fetchProfile/personal" || u.pathname === "/chat/whatsappNumbers/personal") {
+    if (u.pathname === "/chat/fetchProfile/personal") {
+      const num = String(body?.number || "");
+      const pic = evoProfileByJid.get(num);
+      return new Response(JSON.stringify(pic ? { picture: pic } : []), { status: 200 });
+    }
+    if (u.pathname === "/chat/whatsappNumbers/personal") {
       return new Response(JSON.stringify([]), { status: 200 });
     }
     if (u.pathname === "/chat/findMessages/personal") {
@@ -693,6 +699,35 @@ async function correr() {
   assert.ok(db.mensajes.some((m) => m.conversacion_id === convDual.id && m.whatsapp_message_id === "WA-DUAL-OLD"));
   assert.ok(db.mensajes.some((m) => m.conversacion_id === convDual.id && m.whatsapp_message_id === "WA-DUAL-NEW-LID"));
   console.log("✅ 18. Abrir chat por teléfono real trae mensajes tanto de @s.whatsapp.net como del @lid equivalente");
+
+  // 19) Actualiza fotos de perfil viejas/vencidas o faltantes de WhatsApp Personal (webhook y sync completa)
+  const cliAna = db.clientes.find((c) => c.telefono === "+573001112233");
+  assert.ok(cliAna);
+  cliAna.foto_url = "https://pps.whatsapp.net/v/t61.24694-24/111_222_333_n.jpg?oe=EXPIRED";
+  evoProfileByJid.set("573001112233@s.whatsapp.net", "https://pps.whatsapp.net/v/t61.24694-24/777_888_999_n.jpg?oe=FRESH1");
+  const r19a = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: { id: "WA-FOTO-UPD-1", remoteJid: "573001112233@s.whatsapp.net", fromMe: false },
+      message: { conversation: "Cambié mi foto de perfil" },
+      messageTimestamp: Math.floor(Date.now() / 1000) + 400,
+      pushName: "Ana",
+    },
+  });
+  assert.equal(r19a.mensajes_nuevos, 1);
+  assert.equal(cliAna.foto_url, "https://pps.whatsapp.net/v/t61.24694-24/777_888_999_n.jpg?oe=FRESH1");
+
+  evoChats.push({
+    remoteJid: "573001112233@s.whatsapp.net",
+    pushName: "Ana",
+    profilePicUrl: "https://pps.whatsapp.net/v/t61.24694-24/777_888_999_n.jpg?oe=FRESH2",
+    lastMessage: { messageTimestamp: Math.floor(Date.now() / 1000) + 400 },
+  });
+  const r19b = await sincronizarEvolutionDirecto({ completa: true });
+  assert.equal(r19b.ok, true);
+  assert.equal(cliAna.foto_url, "https://pps.whatsapp.net/v/t61.24694-24/777_888_999_n.jpg?oe=FRESH2");
+  console.log("✅ 19. Actualiza fotos de perfil nuevas o vencidas de WhatsApp Personal en webhook y sync");
 
   console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
 }

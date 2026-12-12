@@ -2246,7 +2246,8 @@ export default function CRMApp() {
           if (
             prevIds !== nextIds ||
             actualizada.chatwoot_conversation_id !== abierta.chatwoot_conversation_id ||
-            actualizada.numero_whatsapp !== abierta.numero_whatsapp
+            actualizada.numero_whatsapp !== abierta.numero_whatsapp ||
+            actualizada.clientes?.foto_url !== abierta.clientes?.foto_url
           ) {
             setSelectedConv(actualizada);
             if (actualizada.clientes) setClienteActual(actualizada.clientes);

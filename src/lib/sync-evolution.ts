@@ -315,25 +315,58 @@ let cacheContactosEvo: {
   porFoto: Map<string, string[]>;
   lidPorFoto: Map<string, string[]>;
   fotoPorTel: Map<string, string>;
+  urlPorTel: Map<string, string>;
+  urlPorJid: Map<string, string>;
 } | null = null;
+
+const cacheFotoUrlEvo = new Map<string, { url: string | null; expira: number }>();
+
+function esUrlFotoValida(url: unknown): url is string {
+  const s = String(url || "").trim();
+  return /^https?:\/\//i.test(s);
+}
+
+function debeActualizarFotoCliente(fotoActual: unknown, fotoNueva: unknown): boolean {
+  if (!esUrlFotoValida(fotoNueva)) return false;
+  const actual = String(fotoActual || "").trim();
+  if (!actual) return true;
+  if (actual === fotoNueva) return false;
+  // Si la foto actual ya fue copiada a Supabase Storage y tiene la misma photoKey, conservarla
+  const kActual = whatsappPhotoKey(actual);
+  const kNueva = whatsappPhotoKey(fotoNueva);
+  if (actual.includes("supabase.co/storage") && kActual && kNueva && kActual === kNueva) {
+    return false;
+  }
+  return true;
+}
 
 function indexarItemsEnMapaFotos(
   items: any[],
   porFoto: Map<string, string[]>,
   lidPorFoto: Map<string, string[]>,
-  fotoPorTel: Map<string, string>
+  fotoPorTel: Map<string, string>,
+  urlPorTel: Map<string, string>,
+  urlPorJid: Map<string, string>
 ) {
   for (const c of items) {
-    const key = whatsappPhotoKey(c?.profilePicUrl || c?.picture);
-    if (!key) continue;
+    const rawUrl = c?.profilePicUrl || c?.picture;
+    const urlValida = esUrlFotoValida(rawUrl) ? String(rawUrl).trim() : "";
+    const jid = String(c?.remoteJid || c?.id || "").trim();
+    if (urlValida && jid && !urlPorJid.has(jid)) {
+      urlPorJid.set(jid, urlValida);
+    }
     const tel = extraerTelefonoDeObjetoEvo(c);
+    if (urlValida && tel && !urlPorTel.has(tel)) {
+      urlPorTel.set(tel, urlValida);
+    }
+    const key = whatsappPhotoKey(rawUrl);
+    if (!key) continue;
     if (tel) {
       const arr = porFoto.get(key) || [];
       if (!arr.includes(tel)) arr.push(tel);
       porFoto.set(key, arr);
       if (!fotoPorTel.has(tel)) fotoPorTel.set(tel, key);
     }
-    const jid = String(c?.remoteJid || c?.id || "").trim();
     if (jid.toLowerCase().endsWith("@lid")) {
       const arrLid = lidPorFoto.get(key) || [];
       if (!arrLid.includes(jid)) arrLid.push(jid);
@@ -350,6 +383,8 @@ async function cargarMapaFotosEvo(chatsExtra: any[] = []) {
     const porFoto = new Map<string, string[]>();
     const lidPorFoto = new Map<string, string[]>();
     const fotoPorTel = new Map<string, string>();
+    const urlPorTel = new Map<string, string>();
+    const urlPorJid = new Map<string, string>();
     const r = await evoFetch(
       `/chat/findContacts/${encodeURIComponent(cfg.instance)}`,
       { method: "POST", body: JSON.stringify({}) },
@@ -362,8 +397,8 @@ async function cargarMapaFotosEvo(chatsExtra: any[] = []) {
         : Array.isArray(r.json?.data)
           ? r.json.data
           : [];
-    indexarItemsEnMapaFotos(lista, porFoto, lidPorFoto, fotoPorTel);
-    cacheContactosEvo = { expira: Date.now() + 10 * 60_000, porFoto, lidPorFoto, fotoPorTel };
+    indexarItemsEnMapaFotos(lista, porFoto, lidPorFoto, fotoPorTel, urlPorTel, urlPorJid);
+    cacheContactosEvo = { expira: Date.now() + 10 * 60_000, porFoto, lidPorFoto, fotoPorTel, urlPorTel, urlPorJid };
   }
 
   if (chatsExtra.length > 0 && cacheContactosEvo) {
@@ -371,10 +406,59 @@ async function cargarMapaFotosEvo(chatsExtra: any[] = []) {
       chatsExtra,
       cacheContactosEvo.porFoto,
       cacheContactosEvo.lidPorFoto,
-      cacheContactosEvo.fotoPorTel
+      cacheContactosEvo.fotoPorTel,
+      cacheContactosEvo.urlPorTel,
+      cacheContactosEvo.urlPorJid
     );
   }
   return cacheContactosEvo;
+}
+
+async function obtenerFotoPerfilEvo(
+  jid: string,
+  telefono?: string | null,
+  ignorarCacheNegativa = false
+): Promise<string | null> {
+  const clave = `${jid}|${telefono || ""}`;
+  const hit = cacheFotoUrlEvo.get(clave);
+  if (hit && hit.expira > Date.now() && (hit.url || !ignorarCacheNegativa)) return hit.url;
+
+  const mapa = cacheContactosEvo && cacheContactosEvo.expira > Date.now() ? cacheContactosEvo : null;
+  const desdeMapa =
+    (jid ? mapa?.urlPorJid.get(jid) : null) ||
+    (telefono ? mapa?.urlPorTel.get(telefono) : null) ||
+    null;
+  if (esUrlFotoValida(desdeMapa)) {
+    cacheFotoUrlEvo.set(clave, { url: desdeMapa, expira: Date.now() + 10 * 60_000 });
+    return desdeMapa;
+  }
+
+  const cfg = evolutionConfig();
+  if (!cfg.key) return null;
+
+  const candidatos: string[] = [];
+  if (jid) candidatos.push(jid);
+  const dig = telefono && !String(telefono).includes("@") ? soloDigitos(telefono) : "";
+  if (dig && !candidatos.includes(dig) && !candidatos.includes(`${dig}@s.whatsapp.net`)) {
+    candidatos.push(dig);
+  }
+
+  for (const num of candidatos) {
+    const rProf = await evoFetch(
+      `/chat/fetchProfile/${encodeURIComponent(cfg.instance)}`,
+      { method: "POST", body: JSON.stringify({ number: num }) },
+      3000
+    );
+    const pic = rProf.ok ? (rProf.json?.picture || rProf.json?.profilePicUrl) : null;
+    if (esUrlFotoValida(pic)) {
+      const limpia = String(pic).trim();
+      cacheFotoUrlEvo.set(clave, { url: limpia, expira: Date.now() + 10 * 60_000 });
+      return limpia;
+    }
+  }
+
+  cacheFotoUrlEvo.set(clave, { url: null, expira: Date.now() + 60_000 });
+  return null;
 }
 
 async function buscarTelefonoPorFotoEnEvo(photoKey: string): Promise<string | null> {
@@ -1198,7 +1282,7 @@ async function asegurarClienteYConversacion(opts: {
     if (dispActual && (/[a-z]/i.test(dispActual) || !pareceTelefonoReal(dispActual))) {
       cambios.telefono_display = displayReal;
     }
-    if (opts.fotoUrl && !clienteExistente?.foto_url) {
+    if (debeActualizarFotoCliente(clienteExistente?.foto_url, opts.fotoUrl)) {
       cambios.foto_url = opts.fotoUrl;
     }
     if (Object.keys(cambios).length > 0) {
@@ -1578,6 +1662,7 @@ export async function procesarWebhookEvolution(body: any): Promise<ResultadoSync
         {
           telefono: string;
           display: string;
+          jid: string;
           lidJid: string | null;
           pushName: string | null;
           esEntrante: boolean;
@@ -1601,6 +1686,7 @@ export async function procesarWebhookEvolution(body: any): Promise<ResultadoSync
           porTelefono.set(infoTel.telefono, {
             telefono: infoTel.telefono,
             display: infoTel.display,
+            jid: infoTel.jid,
             lidJid,
             pushName: mapeado.tipo === "recibido" ? pushName : null,
             esEntrante: mapeado.tipo === "recibido",
@@ -1622,11 +1708,12 @@ export async function procesarWebhookEvolution(body: any): Promise<ResultadoSync
           (a, b) => Date.parse(a.creado_en) - Date.parse(b.creado_en)
         );
         const ultimo = ordenados[ordenados.length - 1];
+        const fotoWebhook = await obtenerFotoPerfilEvo(grupo.jid, grupo.telefono, true);
         const conv = await asegurarClienteYConversacion({
           telefono: grupo.telefono,
           display: grupo.display,
           pushName: grupo.pushName,
-          fotoUrl: null,
+          fotoUrl: fotoWebhook,
           esEntrante: grupo.esEntrante,
           resumen: resumenParaLista(ultimo),
           fechaIso: ultimo.creado_en,
@@ -1817,11 +1904,12 @@ export async function sincronizarEvolutionDirecto(opciones: {
         }
         mapeados.sort((a, b) => Date.parse(a.creado_en) - Date.parse(b.creado_en));
         const ultimo = mapeados[mapeados.length - 1];
+        const fotoPuntual = await obtenerFotoPerfilEvo(jid, telInfo.telefono);
         const conv = await asegurarClienteYConversacion({
           telefono: telInfo.telefono,
           display: telInfo.display,
           pushName,
-          fotoUrl: null,
+          fotoUrl: fotoPuntual,
           esEntrante,
           resumen: resumenParaLista(ultimo),
           fechaIso: ultimo.creado_en,
@@ -1874,19 +1962,20 @@ export async function sincronizarEvolutionDirecto(opciones: {
       })
       .sort((a, b) => timestampDeChatEvo(b) - timestampDeChatEvo(a));
 
-    if (chatsRaw.some((c) => String(c?.remoteJid || c?.id || "").toLowerCase().endsWith("@lid"))) {
-      await cargarMapaFotosEvo(chatsRaw);
-    }
+    const mapaFotos =
+      opciones.completa || chatsRaw.some((c) => String(c?.remoteJid || c?.id || "").toLowerCase().endsWith("@lid"))
+        ? await cargarMapaFotosEvo(chatsRaw)
+        : null;
 
     const topeChats = opciones.rapido ? 60 : 120;
     const chats = chatsRaw.slice(0, topeChats);
     res.conversaciones_recorridas = chats.length;
 
-    // Cargar mapa rápido de conversaciones en Supabase (1 sola consulta)
+    // Cargar mapa rápido de conversaciones en Supabase (1 sola consulta, incluye foto actual del cliente)
     const rSb = await sbFetch(
-      `/conversaciones?select=id,cliente_id,numero_whatsapp,fuente,ultimo_mensaje,ultimo_mensaje_en,ultimo_entrante_en,no_leidos,ultimo_leido_en&order=ultimo_mensaje_en.desc.nullslast&limit=1000`
+      `/conversaciones?select=id,cliente_id,numero_whatsapp,fuente,ultimo_mensaje,ultimo_mensaje_en,ultimo_entrante_en,no_leidos,ultimo_leido_en,clientes(id,foto_url)&order=ultimo_mensaje_en.desc.nullslast&limit=1000`
     );
-    const mapaPorTelefono = new Map<string, ConvSb>();
+    const mapaPorTelefono = new Map<string, ConvSb & { clientes?: { id?: string; foto_url?: string | null } | null }>();
     for (const row of Array.isArray(rSb.json) ? rSb.json : []) {
       const rawNum = String(row?.numero_whatsapp || "").trim();
       if (!rawNum) continue;
@@ -1906,11 +1995,14 @@ export async function sincronizarEvolutionDirecto(opciones: {
       jid: string;
       tel: string;
       display: string;
+      fotoChat: string | null;
       actMs: number;
       conv: ConvSb | null;
     }> = [];
     const ahora = Date.now();
     let lidConsultas = 0;
+    let fotosActualizadas = 0;
+    let fotosFetchProfile = 0;
     for (const c of chats) {
       const jid = String(c?.remoteJid || c?.id || "").trim();
       let telReal: string | null = null;
@@ -1946,6 +2038,46 @@ export async function sincronizarEvolutionDirecto(opciones: {
       res.actividad_maxima_ms = Math.max(res.actividad_maxima_ms, actMs);
 
       const conv = mapaPorTelefono.get(tel) || null;
+      let fotoChat: string | null = esUrlFotoValida(c?.profilePicUrl)
+        ? String(c.profilePicUrl).trim()
+        : (mapaFotos?.urlPorJid.get(jid) || mapaFotos?.urlPorTel.get(tel) || null);
+
+      if (
+        !fotoChat &&
+        opciones.completa &&
+        conv?.cliente_id &&
+        !conv?.clientes?.foto_url &&
+        fotosFetchProfile < 8 &&
+        Date.now() < deadline
+      ) {
+        fotosFetchProfile += 1;
+        fotoChat = await obtenerFotoPerfilEvo(jid, telReal || null);
+      }
+
+      // Actualizar foto de perfil del WhatsApp Personal aunque el chat no tenga mensajes nuevos
+      if (
+        conv?.cliente_id &&
+        fotoChat &&
+        fotosActualizadas < 25 &&
+        Date.now() < deadline &&
+        debeActualizarFotoCliente(conv?.clientes?.foto_url, fotoChat)
+      ) {
+        fotosActualizadas += 1;
+        const rFoto = await sbFetch(`/clientes?id=eq.${conv.cliente_id}`, {
+          method: "PATCH",
+          headers: { Prefer: "return=minimal" },
+          body: JSON.stringify(
+            await depurar("clientes", {
+              foto_url: fotoChat,
+              actualizado_en: new Date().toISOString(),
+            })
+          ),
+        });
+        if (rFoto.ok && conv.clientes) {
+          conv.clientes.foto_url = fotoChat;
+        }
+      }
+
       const sbMs = conv?.ultimo_mensaje_en ? Date.parse(conv.ultimo_mensaje_en) || 0 : 0;
       const tieneLidSinFusionar = Boolean(telReal && esLid && mapaPorTelefono.has(jid));
 
@@ -1958,7 +2090,7 @@ export async function sincronizarEvolutionDirecto(opciones: {
         if (conv && actMs > 0 && sbMs > 0 && actMs <= sbMs - 90_000) continue;
       }
 
-      aProcesar.push({ chat: c, jid, tel, display, actMs, conv });
+      aProcesar.push({ chat: c, jid, tel, display, fotoChat, actMs, conv });
     }
 
     const maxPorPasada = opciones.rapido ? 6 : 20;
@@ -1967,7 +2099,7 @@ export async function sincronizarEvolutionDirecto(opciones: {
         res.pendientes = aProcesar.length - i;
         break;
       }
-      const { chat, jid, tel, display, actMs } = aProcesar[i];
+      const { chat, jid, tel, display, fotoChat, actMs } = aProcesar[i];
       const items = await traerMensajesChatEvo(jid, opciones.completa ? 40 : 20);
       const mapeados: MensajeEvoMapeado[] = [];
       const pushNameChat = limpiarNombrePush(
@@ -2010,12 +2142,13 @@ export async function sincronizarEvolutionDirecto(opciones: {
 
       mapeados.sort((a, b) => Date.parse(a.creado_en) - Date.parse(b.creado_en));
       const ultimo = mapeados[mapeados.length - 1];
+      const fotoFinal = fotoChat || (await obtenerFotoPerfilEvo(jid, telFinal));
       const conv = await asegurarClienteYConversacion({
         telefono: telFinal,
         display: displayFinal,
         pushName,
         pushNameConfiable: Boolean(pushNameChat),
-        fotoUrl: chat?.profilePicUrl || null,
+        fotoUrl: fotoFinal,
         esEntrante,
         resumen: resumenParaLista(ultimo),
         fechaIso: ultimo.creado_en,

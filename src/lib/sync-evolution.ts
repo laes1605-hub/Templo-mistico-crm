@@ -194,6 +194,31 @@ function esJidIgnorable(jid: string): boolean {
   return false;
 }
 
+function esNombrePropioInvalido(nombre: unknown): boolean {
+  const s = String(nombre || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+  if (!s) return true;
+  return (
+    s === "voce" ||
+    s === "you" ||
+    s === "tu" ||
+    s === "yo" ||
+    s === "me" ||
+    s === "cliente whatsapp" ||
+    s === "sin nombre" ||
+    s === "desconocido"
+  );
+}
+
+function limpiarNombrePush(nombre: unknown): string | null {
+  const raw = String(nombre || "").trim();
+  if (!raw || esNombrePropioInvalido(raw)) return null;
+  return raw;
+}
+
 function extraerDigitosDeJid(jid: string | null | undefined): string | null {
   const raw = String(jid || "").trim();
   if (!raw || esJidIgnorable(raw)) return null;
@@ -427,6 +452,103 @@ async function buscarTelefonoPorFotoEnSupabase(photoKey: string): Promise<string
   return reales.size === 1 ? Array.from(reales)[0] : null;
 }
 
+function normalizarTextoHuella(v: unknown): string {
+  return String(v || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+function esContenidoAptoParaHuella(contenidoNorm: string): boolean {
+  if (contenidoNorm.length < 8) return false;
+  if (/^\[(?:imagen|audio|video|archivo|documento|sticker|nota de voz|ubicaci[oó]n|contacto)\]$/i.test(contenidoNorm)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Si un chat @lid de Evolution tiene mensajes idénticos (mismo texto no genérico
+ * y misma fecha ±120 s) a una ÚNICA conversación con teléfono real ya guardada
+ * en Supabase (p. ej. sincronizada vía Chatwoot), devuelve ese teléfono real.
+ */
+async function buscarTelefonoPorHuellaDeMensajes(
+  mensajes: Array<{ contenido?: string; creado_en?: string }>
+): Promise<string | null> {
+  const candidatos = mensajes
+    .map((m) => ({
+      texto: normalizarTextoHuella(m.contenido),
+      ts: Date.parse(String(m.creado_en || "")) || 0,
+    }))
+    .filter((m) => m.ts > 0 && esContenidoAptoParaHuella(m.texto))
+    .slice(-8);
+  if (candidatos.length === 0) return null;
+
+  const minMs = Math.min(...candidatos.map((c) => c.ts)) - 120_000;
+  const maxMs = Math.max(...candidatos.map((c) => c.ts)) + 120_000;
+  const rMsgs = await sbFetch(
+    `/mensajes?creado_en=gte.${encodeURIComponent(new Date(minMs).toISOString())}&creado_en=lte.${encodeURIComponent(new Date(maxMs).toISOString())}&select=conversacion_id,contenido,creado_en&limit=250`
+  );
+  if (!rMsgs.ok || !Array.isArray(rMsgs.json) || rMsgs.json.length === 0) return null;
+
+  const matchesPorConv = new Map<string, { count: number; maxLen: number; minDelta: number }>();
+  for (const row of rMsgs.json) {
+    const convId = String(row?.conversacion_id || "").trim();
+    if (!convId) continue;
+    const rowTexto = normalizarTextoHuella(row?.contenido);
+    const rowTs = Date.parse(String(row?.creado_en || "")) || 0;
+    if (!rowTs || !esContenidoAptoParaHuella(rowTexto)) continue;
+    for (const c of candidatos) {
+      const delta = Math.abs(rowTs - c.ts);
+      if (delta <= 120_000 && rowTexto === c.texto) {
+        const prev = matchesPorConv.get(convId) || { count: 0, maxLen: 0, minDelta: Infinity };
+        prev.count += 1;
+        prev.maxLen = Math.max(prev.maxLen, c.texto.length);
+        prev.minDelta = Math.min(prev.minDelta, delta);
+        matchesPorConv.set(convId, prev);
+        break;
+      }
+    }
+  }
+  if (matchesPorConv.size === 0) return null;
+
+  const convIds = Array.from(matchesPorConv.keys()).slice(0, 20);
+  const rConvs = await sbFetch(
+    `/conversaciones?id=in.(${convIds.map((id) => encodeURIComponent(id)).join(",")})&select=id,numero_whatsapp,clientes(telefono)`
+  );
+  if (!rConvs.ok || !Array.isArray(rConvs.json)) return null;
+
+  const statsPorTel = new Map<string, { count: number; maxLen: number; minDelta: number }>();
+  for (const row of rConvs.json) {
+    const convId = String(row?.id || "").trim();
+    const st = matchesPorConv.get(convId);
+    if (!st) continue;
+    const candidatosTel = [row?.clientes?.telefono, row?.numero_whatsapp];
+    let telReal: string | null = null;
+    for (const t of candidatosTel) {
+      const raw = String(t || "").trim();
+      if (!raw || raw.toLowerCase().endsWith("@lid")) continue;
+      if (pareceTelefonoReal(raw)) {
+        telReal = normalizarTelefono(raw);
+        break;
+      }
+    }
+    if (!telReal) continue;
+    const prev = statsPorTel.get(telReal) || { count: 0, maxLen: 0, minDelta: Infinity };
+    prev.count += st.count;
+    prev.maxLen = Math.max(prev.maxLen, st.maxLen);
+    prev.minDelta = Math.min(prev.minDelta, st.minDelta);
+    statsPorTel.set(telReal, prev);
+  }
+
+  if (statsPorTel.size !== 1) return null;
+  const [telUnico, st] = Array.from(statsPorTel.entries())[0];
+  if (st.count >= 2 || (st.count === 1 && st.maxLen >= 18 && st.minDelta <= 60_000)) {
+    return telUnico;
+  }
+  return null;
+}
+
 async function resolverLidATelefono(
   lidJid: string,
   opciones: { omitirMensajes?: boolean; photoUrlHint?: string | null } = {}
@@ -506,7 +628,8 @@ async function resolverLidATelefono(
     }
   }
 
-  // 5) Mensajes del mismo chat en Evolution (alguno puede traer remoteJidAlt/senderPn)
+  // 5) Mensajes del mismo chat en Evolution (alguno puede traer remoteJidAlt/senderPn
+  //    o coincidir por huella de texto/fecha con un chat real ya guardado en Supabase)
   if (!opciones.omitirMensajes) {
     const rMsgs = await evoFetch(
       `/chat/findMessages/${encodeURIComponent(cfg.instance)}`,
@@ -517,12 +640,21 @@ async function resolverLidATelefono(
       5000
     );
     if (rMsgs.ok && rMsgs.json) {
-      for (const m of extraerListaMensajesEvo(rMsgs.json)) {
+      const listaMsgs = extraerListaMensajesEvo(rMsgs.json);
+      for (const m of listaMsgs) {
         const tel = extraerTelefonoDeObjetoEvo(m);
         if (tel) {
           cacheLidTelefono.set(clave, { telefono: tel, expira: Date.now() + 15 * 60_000 });
           return tel;
         }
+      }
+      const mapeadosHuella = listaMsgs
+        .map((m) => mapMensajeEvolution(m))
+        .filter((m): m is MensajeEvoMapeado => Boolean(m));
+      const telHuella = await buscarTelefonoPorHuellaDeMensajes(mapeadosHuella);
+      if (telHuella) {
+        cacheLidTelefono.set(clave, { telefono: telHuella, expira: Date.now() + 15 * 60_000 });
+        return telHuella;
       }
     }
   }
@@ -590,7 +722,7 @@ async function resolverTelefonoDeItem(
     }
     // Último recurso: NO descartar mensajes de WhatsApp cuando Evolution aún
     // no entrega el número real para un @lid; guardar usando el JID @lid.
-    const push = item?.pushName ? String(item.pushName).trim() : "";
+    const push = limpiarNombrePush(item?.pushName);
     recordarJidDeTelefono(remoteJid, remoteJid);
     return {
       telefono: remoteJid,
@@ -984,11 +1116,12 @@ async function asegurarClienteYConversacion(opts: {
     }
   }
 
-  const puedeUsarNombre = Boolean((opts.esEntrante || opts.pushNameConfiable) && opts.pushName && opts.pushName.trim());
+  const pushLimpio = limpiarNombrePush(opts.pushName);
+  const puedeUsarNombre = Boolean((opts.esEntrante || opts.pushNameConfiable) && pushLimpio);
 
   if (!clienteId) {
     const nombreInicial = puedeUsarNombre
-      ? String(opts.pushName).trim()
+      ? String(pushLimpio)
       : "Cliente WhatsApp";
     const nuevoCli = await depurar("clientes", {
       telefono: opts.telefono,
@@ -1020,9 +1153,9 @@ async function asegurarClienteYConversacion(opts: {
     if (
       !tieneManual &&
       puedeUsarNombre &&
-      (!nombreActual || nombreActual === "Cliente WhatsApp")
+      esNombrePropioInvalido(nombreActual)
     ) {
-      cambios.nombre = String(opts.pushName).trim();
+      cambios.nombre = String(pushLimpio);
     }
     if (opts.fotoUrl && !clienteExistente?.foto_url) {
       cambios.foto_url = opts.fotoUrl;
@@ -1609,7 +1742,9 @@ export async function sincronizarEvolutionDirecto(opciones: {
 
         let telResueltoLid: string | null = null;
         if (!telDesdeItem && jid.toLowerCase().endsWith("@lid")) {
-          telResueltoLid = await resolverLidATelefono(jid, { omitirMensajes: true });
+          telResueltoLid =
+            (await resolverLidATelefono(jid, { omitirMensajes: true })) ||
+            (await buscarTelefonoPorHuellaDeMensajes(mapeados));
         }
 
         const telDirectoOpt =
@@ -1627,7 +1762,7 @@ export async function sincronizarEvolutionDirecto(opciones: {
           (rawTel && rawTel.includes("@")
             ? {
                 telefono: rawTel,
-                display: pushName || `WhatsApp ${soloDigitos(rawTel).slice(-6)}`,
+                display: limpiarNombrePush(pushName) || `WhatsApp ${soloDigitos(rawTel).slice(-6)}`,
                 jid,
               }
             : null) ||
@@ -1635,6 +1770,9 @@ export async function sincronizarEvolutionDirecto(opciones: {
         if (!telInfo) return;
 
         recordarJidDeTelefono(telInfo.telefono, jid);
+        if (telResueltoLid && jid.toLowerCase().endsWith("@lid")) {
+          cacheLidTelefono.set(jid, { telefono: telResueltoLid, expira: Date.now() + 15 * 60_000 });
+        }
         mapeados.sort((a, b) => Date.parse(a.creado_en) - Date.parse(b.creado_en));
         const ultimo = mapeados[mapeados.length - 1];
         const conv = await asegurarClienteYConversacion({
@@ -1757,8 +1895,8 @@ export async function sincronizarEvolutionDirecto(opciones: {
       if (!telReal && !esLid) continue;
 
       const tel = telReal || jid;
-      const pushChat = c?.name || c?.pushName || c?.lastMessage?.pushName || null;
-      const display = telReal || (pushChat ? String(pushChat).trim() : `WhatsApp ${soloDigitos(jid).slice(-6) || jid}`);
+      const pushChat = limpiarNombrePush(c?.name || c?.pushName || c?.lastMessage?.pushName);
+      const display = telReal || pushChat || `WhatsApp ${soloDigitos(jid).slice(-6) || jid}`;
       recordarJidDeTelefono(tel, jid);
 
       const actMs = timestampDeChatEvo(c);
@@ -1789,11 +1927,13 @@ export async function sincronizarEvolutionDirecto(opciones: {
       const { chat, jid, tel, display, actMs } = aProcesar[i];
       const items = await traerMensajesChatEvo(jid, opciones.completa ? 40 : 20);
       const mapeados: MensajeEvoMapeado[] = [];
-      const pushNameChat = chat?.name
-        ? String(chat.name)
-        : chat?.pushName && chat?.lastMessage?.key?.fromMe !== true
-          ? String(chat.pushName)
-          : null;
+      const pushNameChat = limpiarNombrePush(
+        chat?.name
+          ? String(chat.name)
+          : chat?.pushName && chat?.lastMessage?.key?.fromMe !== true
+            ? String(chat.pushName)
+            : null
+      );
       let pushName: string | null = pushNameChat;
       let esEntrante = false;
       let telEnMensajes: string | null = null;
@@ -1806,12 +1946,16 @@ export async function sincronizarEvolutionDirecto(opciones: {
         mapeados.push(m);
         if (m.tipo === "recibido") {
           esEntrante = true;
-          if (!pushName && it?.pushName) pushName = String(it.pushName);
+          if (!pushName && it?.pushName) pushName = limpiarNombrePush(it.pushName);
         }
       }
       if (mapeados.length === 0) {
         cacheChatsLimpiosEvo.set(jid, { actMs, expira: Date.now() + 10 * 60_000 });
         continue;
+      }
+
+      if (!telEnMensajes && tel.endsWith("@lid")) {
+        telEnMensajes = await buscarTelefonoPorHuellaDeMensajes(mapeados);
       }
 
       const telFinal = telEnMensajes || tel;

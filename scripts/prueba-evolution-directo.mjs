@@ -221,7 +221,16 @@ global.fetch = async (url, init = {}) => {
     if (u.pathname === "/rest/v1/conversaciones") {
       if (method === "GET") {
         const cid = u.searchParams.get("cliente_id")?.replace(/^eq\./, "");
-        const rows = db.conversaciones.filter((c) => !cid || c.cliente_id === cid);
+        const idIn = u.searchParams.get("id");
+        let rows = db.conversaciones.filter((c) => !cid || c.cliente_id === cid);
+        if (idIn?.startsWith("in.(")) {
+          const set = new Set(idIn.slice(4, -1).split(",").map(decodeURIComponent));
+          rows = rows.filter((c) => set.has(c.id));
+        }
+        rows = rows.map((c) => ({
+          ...c,
+          clientes: db.clientes.find((cl) => cl.id === c.cliente_id) || null,
+        }));
         return new Response(JSON.stringify(rows), { status: 200 });
       }
       if (method === "POST") {
@@ -246,7 +255,17 @@ global.fetch = async (url, init = {}) => {
         const convId = u.searchParams.get("conversacion_id")?.replace(/^eq\./, "");
         const waIn = u.searchParams.get("whatsapp_message_id");
         const urlFilter = u.searchParams.get("url_archivo");
+        const creadoFilters = u.searchParams.getAll("creado_en");
         let rows = db.mensajes.filter((m) => !convId || m.conversacion_id === convId);
+        for (const cf of creadoFilters) {
+          if (cf.startsWith("gte.")) {
+            const minMs = Date.parse(cf.slice(4)) || 0;
+            rows = rows.filter((m) => (Date.parse(m.creado_en) || 0) >= minMs);
+          } else if (cf.startsWith("lte.")) {
+            const maxMs = Date.parse(cf.slice(4)) || Infinity;
+            rows = rows.filter((m) => (Date.parse(m.creado_en) || 0) <= maxMs);
+          }
+        }
         if (waIn?.startsWith("in.(")) {
           const set = new Set(waIn.slice(4, -1).split(",").map(decodeURIComponent));
           rows = rows.filter((m) => m.whatsapp_message_id && set.has(m.whatsapp_message_id));
@@ -548,6 +567,55 @@ async function correr() {
   assert.equal(r15b.ok, true);
   assert.ok(db.mensajes.some((m) => m.conversacion_id === convRealLaura.id && m.whatsapp_message_id === "WA-PUNTUAL-TEL-1"));
   console.log("✅ 15. Abrir chat puntual (@lid o teléfono real) sincroniza y vincula mensajes de Evolution");
+
+  // 16) Chat @lid sin foto ni remoteJidAlt cuyo pushName es "Você" se conecta por huella de mensajes al cliente real
+  const tsHuella = Math.floor(Date.now() / 1000) + 120;
+  db.clientes.push({
+    id: "cli-ivamor",
+    telefono: "+595986539036",
+    nombre: "Ivamor y Marta",
+    nombre_manual: "Ivamor y Marta",
+    foto_url: null,
+  });
+  db.conversaciones.push({
+    id: "conv-ivamor",
+    cliente_id: "cli-ivamor",
+    numero_whatsapp: "+595986539036",
+    fuente: "chatwoot",
+    ultimo_mensaje: "Hola buenas tardes quiero consultar por mi caso",
+    ultimo_mensaje_en: new Date(tsHuella * 1000).toISOString(),
+    no_leidos: 0,
+  });
+  db.mensajes.push({
+    id: "msg-ivamor-1",
+    conversacion_id: "conv-ivamor",
+    tipo: "recibido",
+    tipo_contenido: "texto",
+    contenido: "Hola buenas tardes quiero consultar por mi caso",
+    creado_en: new Date(tsHuella * 1000).toISOString(),
+  });
+  evoMessagesByJid.set("99988877766655@lid", [
+    {
+      key: { id: "WA-HUELLA-1", remoteJid: "99988877766655@lid", fromMe: false },
+      message: { conversation: "Hola buenas tardes quiero consultar por mi caso" },
+      messageTimestamp: tsHuella + 3,
+      pushName: "Você",
+    },
+    {
+      key: { id: "WA-HUELLA-2", remoteJid: "99988877766655@lid", fromMe: false },
+      message: { conversation: "Este segundo mensaje también debe caer en Ivamor y Marta" },
+      messageTimestamp: tsHuella + 15,
+      pushName: "Você",
+    },
+  ]);
+  const r16 = await sincronizarEvolutionDirecto({ jid: "99988877766655@lid", completa: true });
+  assert.equal(r16.ok, true);
+  assert.ok(!db.clientes.some((c) => c.telefono === "99988877766655@lid"));
+  assert.ok(!db.clientes.some((c) => c.nombre === "Você"));
+  assert.ok(db.mensajes.some((m) => m.whatsapp_message_id === "WA-HUELLA-2" && m.conversacion_id !== "conv-999"));
+  const convsIvamor = db.conversaciones.filter((c) => c.cliente_id === "cli-ivamor").map((c) => c.id);
+  assert.ok(db.mensajes.some((m) => convsIvamor.includes(m.conversacion_id) && m.whatsapp_message_id === "WA-HUELLA-2"));
+  console.log("✅ 16. @lid con pushName 'Você' sin foto se vincula por huella de mensajes al cliente real (+595986539036)");
 
   console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
 }

@@ -3,6 +3,7 @@ import { supabase } from "../../../lib/supabase";
 import { remuxWebmToOgg } from "../../../lib/webm-to-ogg";
 import { sendVoiceNoteViaMeta, obtenerCredencialesMeta } from "../../../lib/meta-voice-note";
 import { sendEvolutionVoiceNote } from "../../../lib/evolution-audio";
+import { sendStickerViaMeta, sendEvolutionSticker } from "../../../lib/whatsapp-sticker";
 import { buscarOCrearConversacionChatwoot, chatwootAuthHeaders, chatwootConfig } from "../../../lib/chatwoot";
 import { esDataUri, dataUriAStorage, descargarAdjuntoDeStorage } from "../../../lib/media-storage";
 
@@ -37,7 +38,7 @@ const isWebmBuffer = (bytes: Buffer | null) =>
 export async function POST(req: Request) {
   try {
     const body = await req.json();
-    const { conversacionId, clienteId, numeroWhatsApp, texto, fileBase64, fileMime, fileName, fileUrl, cuentaResponsable } = body;
+    const { conversacionId, clienteId, numeroWhatsApp, texto, fileBase64, fileMime, fileName, fileUrl, cuentaResponsable, esSticker: esStickerParam } = body;
 
     if (!numeroWhatsApp || (!texto?.trim() && !fileBase64 && !fileUrl)) {
       return NextResponse.json({ error: "Faltan parámetros requeridos" }, { status: 400 });
@@ -82,11 +83,17 @@ export async function POST(req: Request) {
         String(fileName || "").toLowerCase().includes("audio")
       )
     );
+    const isSticker = Boolean(
+      pureBase64 && !isAudio && (
+        esStickerParam === true ||
+        (mime === "image/webp" && String(fileName || "").toLowerCase().includes("sticker"))
+      )
+    );
 
     let tipoGuardado = "texto";
     if (isAudio) {
       tipoGuardado = "audio";
-    } else if (pureBase64 && (mime.startsWith("image/") || /\.(jpe?g|png|gif|webp|bmp|heic|heif)$/i.test(String(fileName || "")))) {
+    } else if (pureBase64 && (isSticker || mime.startsWith("image/") || /\.(jpe?g|png|gif|webp|bmp|heic|heif)$/i.test(String(fileName || "")))) {
       tipoGuardado = "imagen";
     } else if (pureBase64 && (mime.startsWith("video/") || /\.(mp4|webm|mov|avi|mkv)$/i.test(String(fileName || "")))) {
       tipoGuardado = "video";
@@ -181,6 +188,7 @@ export async function POST(req: Request) {
     }
 
     let envioAudioVia: "meta_direct" | "chatwoot" | "evolution" | null = null;
+    let envioStickerVia: "meta_direct" | "chatwoot" | "evolution_sticker" | "evolution_media" | null = null;
     let evolutionIsPtt = false;
     let audioReason: string | null = null;
     let whatsappMessageId: string | null = null;
@@ -272,12 +280,28 @@ export async function POST(req: Request) {
           }
         } else if (isAudio) {
           audioReason = `el archivo está en ${outgoingMime}, que WhatsApp API no acepta como nota de voz (sólo OGG/Opus)`;
+        } else if (isSticker && outgoingMime === "image/webp") {
+          const directSticker = await sendStickerViaMeta({
+            chatwootUrl,
+            chatwootToken,
+            chatwootConversationId: chatwootConvId,
+            fallbackToDigits: cleanNumber,
+            webp: bytes,
+            metaCreds: await obtenerCredencialesMeta(),
+          });
+          if (directSticker.ok) {
+            envioStickerVia = "meta_direct";
+            whatsappMessageId = directSticker.messageId || null;
+          } else {
+            console.warn("[send-message] Envío directo de sticker a Meta falló, se reintenta por Chatwoot:", (directSticker as { reason?: string }).reason);
+          }
         }
 
-        if (!envioAudioVia) {
+        if (!envioAudioVia && !envioStickerVia) {
           const form = new FormData();
           const placeholderContenido =
             isAudio ? "🎤 Nota de voz"
+            : isSticker ? "✨ Sticker"
             : tipoGuardado === "imagen" ? "📷 Imagen"
             : tipoGuardado === "video" ? "🎥 Video"
             : "Archivo adjunto";
@@ -297,6 +321,7 @@ export async function POST(req: Request) {
             headers: chatwootAuthHeaders(chatwootToken),
             body: form,
           });
+          if (isSticker && response.ok) envioStickerVia = "chatwoot";
         }
       } else {
         response = await fetch(endpoint, {
@@ -369,6 +394,29 @@ export async function POST(req: Request) {
           audioReason = "WhatsApp Personal aceptó el audio como archivo (sendMedia) y no como nota de voz nativa (PTT)";
           console.warn("[send-message] Evolution aceptó el audio por sendMedia (no PTT):", sent.detail);
         }
+      } else if (pureBase64 && isSticker) {
+        let bytes: Buffer;
+        try {
+          bytes = Buffer.from(pureBase64, "base64");
+        } catch {
+          return NextResponse.json({ error: "El sticker no tiene un formato válido." }, { status: 400 });
+        }
+        const evoInstance = (process.env.EVOLUTION_INSTANCE || "personal").trim();
+        const sentSticker = await sendEvolutionSticker({
+          evoUrl,
+          evoKey,
+          instance: evoInstance,
+          number: numeroEvolution,
+          bytes,
+          mime,
+        });
+        if (sentSticker.ok === false) {
+          return NextResponse.json({
+            error: `WhatsApp Personal no aceptó el sticker (${sentSticker.status}). ${sentSticker.detail}`,
+          }, { status: 502 });
+        }
+        whatsappMessageId = sentSticker.whatsappMessageId || null;
+        envioStickerVia = sentSticker.via === "sendSticker" ? "evolution_sticker" : "evolution_media";
       } else if (pureBase64) {
         const evoInstance = (process.env.EVOLUTION_INSTANCE || "personal").trim();
         let mediatype = "document";
@@ -411,7 +459,7 @@ export async function POST(req: Request) {
     }
 
     if (conversacionId) {
-      const contenidoFinal = texto?.trim() || (pureBase64 ? `[${tipoGuardado}]` : "");
+      const contenidoFinal = isSticker ? "[sticker]" : (texto?.trim() || (pureBase64 ? `[${tipoGuardado}]` : ""));
       // AHORRO DE EGRESS: el adjunto se sube a Supabase Storage y en la tabla
       // queda solo la URL pública. Si la subida falla, se conserva el base64
       // para no perder el archivo (plan B).
@@ -419,6 +467,7 @@ export async function POST(req: Request) {
       if (esDataUri(storedFileBase64)) {
         const nombreBaseAdjunto =
           tipoGuardado === "audio" ? "nota_de_voz"
+          : isSticker ? "sticker"
           : tipoGuardado === "imagen" ? "imagen"
           : tipoGuardado === "video" ? "video"
           : safeFileName(fileName, mime);
@@ -444,6 +493,7 @@ export async function POST(req: Request) {
 
       const resumenUltimo =
         tipoGuardado === "audio" ? "🎤 Nota de voz"
+        : isSticker ? "✨ Sticker"
         : tipoGuardado === "imagen" ? (texto?.trim() ? `📷 ${texto.trim()}` : "📷 Imagen")
         : tipoGuardado === "video" ? (texto?.trim() ? `🎥 ${texto.trim()}` : "🎥 Video")
         : tipoGuardado === "archivo" ? (texto?.trim() || "📎 Archivo adjunto")
@@ -468,8 +518,16 @@ export async function POST(req: Request) {
     }
 
     const voiceNote = envioAudioVia === "meta_direct" || (envioAudioVia === "evolution" && evolutionIsPtt);
+    const stickerNative = envioStickerVia === "meta_direct" || envioStickerVia === "evolution_sticker";
 
-    return NextResponse.json({ success: true, voiceNote, via: envioAudioVia, cuenta: cuentaDestino, audioReason: voiceNote ? null : audioReason });
+    return NextResponse.json({
+      success: true,
+      voiceNote,
+      stickerNative,
+      via: envioAudioVia || envioStickerVia,
+      cuenta: cuentaDestino,
+      audioReason: voiceNote ? null : audioReason,
+    });
   } catch (error: any) {
     console.error("Error en send-message:", error);
     return NextResponse.json({ error: error.message || "No se pudo enviar el mensaje." }, { status: 500 });

@@ -921,7 +921,7 @@ function mapMensajeEvolution(item: any): MensajeEvoMapeado | null {
   } else if (rawMsg.stickerMessage) {
     tipoContenido = "imagen";
     hasMedia = true;
-    contenido = "[imagen]";
+    contenido = "[sticker]";
   } else if (rawMsg.videoMessage) {
     tipoContenido = "video";
     hasMedia = true;
@@ -968,6 +968,7 @@ function mapMensajeEvolution(item: any): MensajeEvoMapeado | null {
 function resumenParaLista(m: MensajeEvoMapeado): string {
   if (m.tipo_contenido === "audio") return "[audio]";
   if (m.tipo_contenido === "imagen") {
+    if (m.contenido === "[sticker]") return "✨ Sticker";
     return m.contenido === "[imagen]" ? "[imagen]" : `📷 ${m.contenido}`;
   }
   if (m.tipo_contenido === "video") {

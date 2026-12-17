@@ -7,9 +7,10 @@ import VoiceNotePlayer from "../components/VoiceNotePlayer";
 import ChatImage from "../components/ChatImage";
 import ChatVideo from "../components/ChatVideo";
 import ChatFile from "../components/ChatFile";
+import EmojiStickerPicker, { type SelectedStickerPayload } from "../components/EmojiStickerPicker";
 import CerebroPanel from "../components/CerebroPanel";
 import AjustesPanel from "../components/AjustesPanel";
-import { downloadMany, guessImageFilename, guessFilename, isImageMessage, isAudioMessage, isVideoMessage, isFileMessage, saveAudioFiles } from "../lib/download-media";
+import { downloadMany, guessImageFilename, guessFilename, isImageMessage, isAudioMessage, isVideoMessage, isFileMessage, isStickerMessage, saveAudioFiles } from "../lib/download-media";
 import { audioMensajeToArchivo } from "../lib/audio-download";
 import {
   type RespuestaRapida,
@@ -84,7 +85,7 @@ import {
   Sparkles, Play, Pause, RefreshCw, Stethoscope, Image as ImageIcon, ChevronDown, ChevronRight, Download,
   Archive, ArchiveRestore, Search, AlertTriangle, GitBranch, Check, CheckCheck, Zap, Type,
   StickyNote, FileText, Coins, Globe, Percent, Save, Eye, EyeOff, Palette, Power, User, Landmark, UserPlus,
-  PhoneCall, BellRing, Video, Moon
+  PhoneCall, BellRing, Video, Moon, Smile
 } from "lucide-react";
 import PanelCategorias, {
   CAT_TODOS as CATEGORIA_TODOS,
@@ -488,6 +489,8 @@ export default function CRMApp() {
   const [showEtapaMenu, setShowEtapaMenu] = useState(false);
   // RESPUESTAS RÁPIDAS (textos, audios OGG, imágenes) — sirven para todas las conversaciones
   const [showRespuestasMenu, setShowRespuestasMenu] = useState(false);
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const messageInputRef = useRef<HTMLInputElement>(null);
   const [respuestasRapidas, setRespuestasRapidas] = useState<RespuestaRapida[]>([]);
   const [rrBorrador, setRrBorrador] = useState<null | {
     tipo: "texto" | "audio" | "imagen";
@@ -879,6 +882,7 @@ export default function CRMApp() {
         })();
         let preview = msg.contenido || "";
         if (msg.tipo_contenido === "audio" || /\[audio\]|\[nota_de_voz\]/i.test(preview)) preview = "🎤 Nota de voz";
+        else if (isStickerMessage(msg)) preview = "✨ Sticker";
         else if (msg.tipo_contenido === "imagen") preview = "📷 Imagen";
         else if (msg.tipo_contenido === "video") preview = "📹 Video";
         if (preview.length > 90) preview = preview.slice(0, 90) + "…";
@@ -1367,7 +1371,7 @@ export default function CRMApp() {
     ].filter(Boolean) as Array<{ url: string; label: string; filename: string }>;
     const seen = new Set(labeled.map((f) => f.url));
     const delChat = (msgs || [])
-      .filter((m) => m.tipo !== "enviado" && isImageMessage(m))
+      .filter((m) => m.tipo !== "enviado" && isImageMessage(m) && !isStickerMessage(m))
       .map((m: any, i: number) => ({
         url: String(m.url_archivo),
         label: `Chat ${i + 1}`,
@@ -4009,7 +4013,7 @@ export default function CRMApp() {
   }
 
   // ===================== ENVIAR MENSAJE =====================
-  async function sendToApi(texto: string, fileBase64: string | null = null, fileMime: string | null = null, fileName: string | null = null, fileUrl: string | null = null) {
+  async function sendToApi(texto: string, fileBase64: string | null = null, fileMime: string | null = null, fileName: string | null = null, fileUrl: string | null = null, esSticker = false) {
     if (!selectedConv) return;
     setIsSending(true);
     setSendError("");
@@ -4027,7 +4031,7 @@ export default function CRMApp() {
           clienteId: selectedConv.cliente_id || clienteActual?.id,
           numeroWhatsApp: selectedConv.numero_whatsapp,
           cuentaResponsable,
-          texto, fileBase64, fileMime, fileName, fileUrl
+          texto, fileBase64, fileMime, fileName, fileUrl, esSticker
         }),
       });
       const result = await response.json().catch(() => ({}));
@@ -4059,6 +4063,7 @@ export default function CRMApp() {
   async function handleSendMessage(e: React.FormEvent) {
     e.preventDefault();
     if (!nuevoMensaje.trim() || isSending) return;
+    setShowEmojiPicker(false);
     const txt = nuevoMensaje;
     setNuevoMensaje("");
     try {
@@ -4066,6 +4071,33 @@ export default function CRMApp() {
     } catch {
       setNuevoMensaje(txt);
     }
+  }
+
+  function insertarEmojiEnMensaje(emoji: string) {
+    const input = messageInputRef.current;
+    if (!input) {
+      setNuevoMensaje((prev) => `${prev}${emoji}`);
+      return;
+    }
+    const start = input.selectionStart ?? nuevoMensaje.length;
+    const end = input.selectionEnd ?? nuevoMensaje.length;
+    const next = nuevoMensaje.slice(0, start) + emoji + nuevoMensaje.slice(end);
+    setNuevoMensaje(next);
+    const cursorPos = start + emoji.length;
+    requestAnimationFrame(() => {
+      try {
+        input.focus();
+        input.setSelectionRange(cursorPos, cursorPos);
+      } catch {}
+    });
+  }
+
+  async function enviarSticker(payload: SelectedStickerPayload) {
+    if (!selectedConv || isSending) return;
+    setShowEmojiPicker(false);
+    try {
+      await sendToApi("", payload.dataUri, payload.mime, payload.fileName, null, true);
+    } catch {}
   }
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -5792,7 +5824,8 @@ export default function CRMApp() {
                     {mensajes.map((msg, idxMsg) => {
                       const isMe = msg.tipo === "enviado";
                       const isAudioMsg = isAudioMessage(msg);
-                      const isImgMsg = isImageMessage(msg);
+                      const isStickerMsg = isStickerMessage(msg);
+                      const isImgMsg = !isStickerMsg && isImageMessage(msg);
                       const isVidMsg = isVideoMessage(msg);
                       const isDocMsg = isFileMessage(msg);
                       const slug = slugFoto(getDisplayName(clienteActual, selectedConv));
@@ -5818,10 +5851,14 @@ export default function CRMApp() {
                         <React.Fragment key={msg.id}>
                         {mostrarDivisorFecha && <DivisorFecha fecha={msg.creado_en} />}
                         <div className={`flex ${isMe ? "justify-end" : "justify-start"} ${esPrimeroDeGrupo ? "mt-2" : "mt-0.5"}`}>
-                          <div className={`max-w-[85%] md:max-w-[70%] px-2.5 py-1.5 shadow-sm ${
-                            isMe
-                              ? `bg-wa-out text-wa-ink ${esPrimeroDeGrupo ? "wa-tail-out rounded-lg rounded-tr-none" : "rounded-lg"}`
-                              : `bg-wa-in text-wa-ink ${esPrimeroDeGrupo ? "wa-tail-in rounded-lg rounded-tl-none" : "rounded-lg"}`
+                          <div className={`max-w-[85%] md:max-w-[70%] ${
+                            isStickerMsg
+                              ? "px-1 py-0.5 bg-transparent shadow-none"
+                              : `px-2.5 py-1.5 shadow-sm ${
+                                  isMe
+                                    ? `bg-wa-out text-wa-ink ${esPrimeroDeGrupo ? "wa-tail-out rounded-lg rounded-tr-none" : "rounded-lg"}`
+                                    : `bg-wa-in text-wa-ink ${esPrimeroDeGrupo ? "wa-tail-in rounded-lg rounded-tl-none" : "rounded-lg"}`
+                                }`
                           }`}>
                             {(() => {
                               if (isAudioMsg && msg.url_archivo) {
@@ -5830,6 +5867,16 @@ export default function CRMApp() {
                                     <VoiceNotePlayer src={msg.url_archivo} isMe={isMe} />
                                     {pieDeFoto && <p className="text-sm whitespace-pre-wrap leading-relaxed">{pieDeFoto}</p>}
                                   </div>
+                                );
+                              }
+                              if (isStickerMsg && msg.url_archivo) {
+                                return (
+                                  <img
+                                    src={msg.url_archivo}
+                                    alt="Sticker"
+                                    className="w-32 h-32 md:w-36 md:h-36 object-contain select-none drop-shadow"
+                                    loading="lazy"
+                                  />
                                 );
                               }
                               if (isImgMsg && msg.url_archivo) {
@@ -5870,7 +5917,7 @@ export default function CRMApp() {
                               return <p className="text-sm whitespace-pre-wrap leading-relaxed">{msg.contenido}</p>;
                             })()}
                             {/* Hora + doble check de enviado, dentro de la burbuja. */}
-                            <div className="flex items-center gap-1 justify-end mt-0.5">
+                            <div className={`flex items-center gap-1 justify-end mt-0.5 ${isStickerMsg ? "px-2 py-0.5 rounded-full bg-wa-deep/80 w-fit ml-auto" : ""}`}>
                               {isAudioMsg && msg.url_archivo && (
                                 <button
                                   type="button"
@@ -5970,9 +6017,37 @@ export default function CRMApp() {
                       </div>
                     ) : (
                       <form onSubmit={handleSendMessage} className="flex-1 min-w-0 flex flex-wrap items-center gap-1 md:gap-1.5">
+                        <div className="relative flex-shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowEtapaMenu(false);
+                              setShowRespuestasMenu(false);
+                              setShowEmojiPicker((v) => !v);
+                            }}
+                            disabled={clienteActual.es_spam || isSending}
+                            className={`p-2 rounded-full transition-colors disabled:opacity-40 ${
+                              showEmojiPicker
+                                ? "text-wa-green bg-wa-hover"
+                                : "text-wa-mute hover:text-wa-ink hover:bg-wa-hover"
+                            }`}
+                            title="Emojis y stickers"
+                            aria-label="Emojis y stickers"
+                          >
+                            <Smile className="w-5 h-5" />
+                          </button>
+                          {showEmojiPicker && (
+                            <EmojiStickerPicker
+                              disabled={clienteActual.es_spam || isSending}
+                              onSelectEmoji={insertarEmojiEnMensaje}
+                              onSelectSticker={enviarSticker}
+                              onClose={() => setShowEmojiPicker(false)}
+                            />
+                          )}
+                        </div>
                         {/* size={1}: sin esto el input mide ~360 px de ancho intrínseco
                             y ese mínimo ensanchaba la ventana del cliente. */}
-                        <input type="text" size={1} value={nuevoMensaje} onChange={(e) => setNuevoMensaje(e.target.value)} placeholder="Escribe un mensaje" disabled={clienteActual.es_spam || isSending} className="flex-1 min-w-0 bg-wa-input border border-transparent rounded-full px-4 py-2.5 text-sm text-wa-ink placeholder-wa-mute focus:outline-none focus:border-wa-green/40 disabled:opacity-50" />
+                        <input ref={messageInputRef} type="text" size={1} value={nuevoMensaje} onChange={(e) => setNuevoMensaje(e.target.value)} placeholder="Escribe un mensaje" disabled={clienteActual.es_spam || isSending} className="flex-1 min-w-0 bg-wa-input border border-transparent rounded-full px-4 py-2.5 text-sm text-wa-ink placeholder-wa-mute focus:outline-none focus:border-wa-green/40 disabled:opacity-50" />
                         <button type="button" onClick={() => fileInputRef.current?.click()} disabled={clienteActual.es_spam || isSending} className="p-2 text-wa-mute hover:text-wa-ink hover:bg-wa-hover rounded-full transition-colors disabled:opacity-40 flex-shrink-0" title="Enviar archivos"><Paperclip className="w-5 h-5" /></button>
                         <div className="relative flex-shrink-0">
                           <button type="button" onClick={() => setShowEtapaMenu((v) => !v)} disabled={isSending} className="p-2 text-wa-mute hover:text-wa-ink hover:bg-wa-hover rounded-full transition-colors disabled:opacity-40" title="Cambiar etapa del cliente"><GitBranch className="w-5 h-5" /></button>

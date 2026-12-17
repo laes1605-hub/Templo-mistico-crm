@@ -729,6 +729,30 @@ async function correr() {
   assert.equal(cliAna.foto_url, "https://pps.whatsapp.net/v/t61.24694-24/777_888_999_n.jpg?oe=FRESH2");
   console.log("✅ 19. Actualiza fotos de perfil nuevas o vencidas de WhatsApp Personal en webhook y sync");
 
+  // 20) Stickers entrantes de Evolution se guardan como [sticker] y resumen '✨ Sticker'
+  const r20 = await procesarWebhookEvolution({
+    event: "messages.upsert",
+    instance: "personal",
+    data: {
+      key: { id: "WA-STICKER-1", remoteJid: "573001112233@s.whatsapp.net", fromMe: false },
+      message: { stickerMessage: { mimetype: "image/webp" } },
+      messageTimestamp: Math.floor(Date.now() / 1000) + 450,
+      pushName: "Ana",
+    },
+  });
+  assert.equal(r20.mensajes_nuevos, 1);
+  const msgSticker = db.mensajes.find((m) => m.whatsapp_message_id === "WA-STICKER-1");
+  assert.ok(msgSticker);
+  assert.equal(msgSticker.contenido, "[sticker]");
+  assert.equal(msgSticker.tipo_contenido, "imagen");
+  const convAna = db.conversaciones.find((c) => c.id === msgSticker.conversacion_id);
+  assert.equal(convAna.ultimo_mensaje, "✨ Sticker");
+
+  const { isStickerMessage } = await import("../src/lib/download-media.ts");
+  assert.equal(isStickerMessage({ url_archivo: "https://sb.local/sticker.webp", contenido: "[sticker]", tipo_contenido: "imagen" }), true);
+  assert.equal(isStickerMessage({ url_archivo: "https://sb.local/foto.jpg", contenido: "Mi foto", tipo_contenido: "imagen" }), false);
+  console.log("✅ 20. Stickers entrantes y salientes se distinguen con [sticker] y ✨ Sticker");
+
   console.log("\n🎉 TODAS LAS PRUEBAS DE EVOLUTION DIRECTO PASARON");
 }
 

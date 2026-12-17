@@ -907,7 +907,7 @@ async function sincronizarMensajes(
   return {
     nuevos: porInsertar.length,
     vinculados,
-    entrantes: mapeados.filter((m) => m.tipo === "recibido").map((m) => m.creado_en),
+    entrantes: porInsertar.filter((m) => m.tipo === "recibido").map((m) => m.creado_en),
   };
 }
 
@@ -915,6 +915,12 @@ async function sincronizarMensajes(
 async function recalcularNoLeidos(
   tocadas: Array<{ convId: string; no_leidos: number | null; ultimo_leido_en: string | null; entrantes: string[] }>
 ): Promise<void> {
+  // Sólo los mensajes ENTRANTES pueden aumentar o recalcular no_leidos.
+  // Una respuesta saliente (p. ej. de Luna o de un asesor) jamás debe
+  // limpiar ni recalcular a la baja las conversaciones pendientes "Por leer".
+  const conEntrantes = tocadas.filter((t) => t.entrantes.length > 0);
+  if (conEntrantes.length === 0) return;
+
   const rpc = await sbFetch("/rpc/sincronizar_no_leidos", {
     method: "POST",
     headers: { Prefer: "return=minimal" },
@@ -922,15 +928,26 @@ async function recalcularNoLeidos(
   });
   if (rpc.ok) return;
 
-  // Respaldo manual (función aún no creada en Supabase).
-  for (const t of tocadas) {
-    const limite = Date.parse(t.ultimo_leido_en || "1970-01-01T00:00:00Z") || 0;
-    const cuenta = t.entrantes.filter((iso) => Date.parse(iso) > limite).length;
-    if ((t.no_leidos || 0) !== cuenta) {
+  // Respaldo manual: contar en Supabase todos los mensajes entrantes
+  // posteriores a ultimo_leido_en (nunca usar sólo t.entrantes del lote ni
+  // bajar no_leidos a 0 cuando acaban de llegar mensajes entrantes).
+  for (const t of conEntrantes) {
+    const limiteIso = t.ultimo_leido_en || "1970-01-01T00:00:00Z";
+    const limite = Date.parse(limiteIso) || 0;
+    const cuentaLote = t.entrantes.filter((iso) => Date.parse(iso) > limite).length;
+    let cuentaDb = 0;
+    const q = await sbFetch(
+      `/mensajes?conversacion_id=eq.${encodeURIComponent(t.convId)}&tipo=neq.enviado&creado_en=gt.${encodeURIComponent(limiteIso)}&select=id`
+    );
+    if (q.ok && Array.isArray(q.json)) {
+      cuentaDb = q.json.length;
+    }
+    const nuevo = Math.max(t.no_leidos || 0, cuentaDb, cuentaLote, t.entrantes.length);
+    if (nuevo > (t.no_leidos || 0)) {
       await sbFetch(`/conversaciones?id=eq.${t.convId}`, {
         method: "PATCH",
         headers: { Prefer: "return=minimal" },
-        body: JSON.stringify(await depurar("conversaciones", { no_leidos: cuenta })),
+        body: JSON.stringify(await depurar("conversaciones", { no_leidos: nuevo })),
       });
     }
   }
@@ -1179,7 +1196,7 @@ async function sincronizarConversacionCw(
     const sync = await sincronizarMensajes(convRow.id, mensajesCw, res, {
       ventana: opts.ventanaDedupe,
     });
-    if (sync.nuevos > 0) {
+    if (sync.nuevos > 0 && sync.entrantes.length > 0) {
       tocadas.push({
         convId: convRow.id,
         no_leidos: convRow.no_leidos,
@@ -1529,7 +1546,7 @@ export async function procesarEventoWebhook(
               )
             : Promise.resolve(null),
         ]);
-        if (sync.nuevos > 0) {
+        if (sync.nuevos > 0 && sync.entrantes.length > 0) {
           await recalcularNoLeidos([
             {
               convId: existente.id,
@@ -1582,7 +1599,7 @@ export async function procesarEventoWebhook(
         ventana: true,
         soloExistentes: opciones.soloActualizarExistentes,
       });
-      if (sync.nuevos > 0) {
+      if (sync.nuevos > 0 && sync.entrantes.length > 0) {
         await recalcularNoLeidos([
           {
             convId: convRow.id,

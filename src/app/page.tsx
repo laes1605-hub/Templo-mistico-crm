@@ -723,10 +723,15 @@ export default function CRMApp() {
 
   const hayChatAbierto = selectedConv !== null;
 
-  // Al volver a la app con un chat abierto, ese chat cuenta como revisado
+  // Al volver a la app con un chat abierto en la pestaña de Chats, ese chat cuenta como revisado
   useEffect(() => {
     const onVis = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "visible" && selectedConvRef.current) {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible" &&
+        tabRef.current === "chats" &&
+        selectedConvRef.current
+      ) {
         marcarLeido(selectedConvRef.current);
       }
     };
@@ -842,10 +847,16 @@ export default function CRMApp() {
         const conv = conversacionesRef.current.find((c) => c.id === msg.conversacion_id || (c.all_conv_ids && c.all_conv_ids.includes(msg.conversacion_id)));
         // Spam: ni recordatorios ni notificaciones
         if (conv?.clientes?.es_spam) return;
-        // Si el chat está abierto y la app visible, se marca como leído al vuelo
+        // Si el chat está abierto en la pestaña de Chats y la app visible, se marca como leído al vuelo
         const abierta = typeof document !== "undefined" && document.visibilityState === "visible";
         const convAbierta = selectedConvRef.current;
-        const estaEnChat = convAbierta && (convAbierta.id === msg.conversacion_id || (convAbierta.all_conv_ids && convAbierta.all_conv_ids.includes(msg.conversacion_id)));
+        const estaEnChat =
+          tabRef.current === "chats" &&
+          Boolean(
+            convAbierta &&
+              (convAbierta.id === msg.conversacion_id ||
+                (convAbierta.all_conv_ids && convAbierta.all_conv_ids.includes(msg.conversacion_id)))
+          );
 
         // Actualizar la bandeja al instante (sin esperar el refetch de r-conv)
         setConversaciones((prev) => {

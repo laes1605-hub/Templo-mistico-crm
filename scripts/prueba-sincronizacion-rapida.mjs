@@ -105,6 +105,7 @@ const estado = {
     { id: "m-3", conversacion_id: "conv-2", chatwoot_message_id: "801", tipo: "recibido", tipo_contenido: "texto", contenido: "viejo", url_archivo: null, creado_en: iso((nowSec - 86400) * 1000) },
   ],
   llamadas: [],
+  rpcFalla: false,
 };
 
 globalThis.fetch = async (urlRaw, init = {}) => {
@@ -148,8 +149,16 @@ globalThis.fetch = async (urlRaw, init = {}) => {
         : estado.mensajes.slice();
       const orden = url.searchParams.get("order");
       if (orden === "creado_en.desc") rows.sort((a, b) => Date.parse(b.creado_en) - Date.parse(a.creado_en));
+      const tipoParam = url.searchParams.get("tipo");
+      if (tipoParam && tipoParam.startsWith("neq.")) {
+        const exc = tipoParam.slice(4);
+        rows = rows.filter((m) => m.tipo !== exc);
+      }
       const desde = url.searchParams.get("creado_en");
-      if (desde) rows = rows.filter((m) => Date.parse(m.creado_en) >= Date.parse(desde.replace("gte.", "")));
+      if (desde) {
+        if (desde.startsWith("gt.")) rows = rows.filter((m) => Date.parse(m.creado_en) > Date.parse(desde.slice(3)));
+        else rows = rows.filter((m) => Date.parse(m.creado_en) >= Date.parse(desde.replace("gte.", "")));
+      }
       const idsQ = url.searchParams.get("chatwoot_message_id");
       if (idsQ && idsQ.startsWith("in.")) {
         const ids = idsQ.slice(4, -1).split(",");
@@ -160,7 +169,10 @@ globalThis.fetch = async (urlRaw, init = {}) => {
       if (limite > 0) rows = rows.slice(0, limite);
       return Resp(200, rows);
     }
-    if (url.pathname === "/rest/v1/rpc/sincronizar_no_leidos") return Resp(200, null);
+    if (url.pathname === "/rest/v1/rpc/sincronizar_no_leidos") {
+      if (estado.rpcFalla) return Resp(500, { message: "UPDATE requires a WHERE clause" });
+      return Resp(200, null);
+    }
     return Resp(404, { error: "ruta no simulada: " + url.pathname });
   }
 
@@ -414,6 +426,70 @@ check(
   Boolean(estado.mensajes.find((m) => m.chatwoot_message_id === "906")) && r.pendientes === 0,
   JSON.stringify(r)
 );
+
+// ============ 11) Respuesta de Luna (saliente): NO quita el chat de "Por leer" ============
+// Si el cliente ya envió datos (no_leidos > 0) y Luna responde (message_type: outgoing),
+// aunque el RPC sincronizar_no_leidos falle (p. ej. pg-safeupdate), no_leidos NO debe
+// ponerse en 0 ni bajar al tamaño del lote parcial.
+estado.rpcFalla = true;
+conv1.no_leidos = 2;
+conv1.ultimo_leido_en = iso(nowMs - 60_000);
+estado.llamadas.length = 0;
+r = await mod.procesarEventoWebhook({
+  event: "message_created",
+  id: 907,
+  content: "Perfecto, ya recibí tus datos. En breve te atendemos.",
+  message_type: "outgoing",
+  created_at: nowSec + 600,
+  conversation: { id: 77, custom_attributes: {} },
+  sender: { phone_number: "+573001112233", name: "Luna" },
+});
+check(
+  "Luna webhook saliente: mantiene no_leidos intacto (no quita de Por leer)",
+  r.mensajes_nuevos === 1 && conv1.no_leidos === 2,
+  `no_leidos=${conv1.no_leidos}, r=${JSON.stringify(r)}`
+);
+check(
+  "Luna webhook saliente: no invoca sincronizar_no_leidos en mensajes salientes",
+  !estado.llamadas.some((l) => l.path.includes("sincronizar_no_leidos")),
+  JSON.stringify(estado.llamadas.map((l) => l.path))
+);
+
+estado.mensajesCw77.push({
+  id: 908,
+  message_type: 1,
+  content: "Seguimiento automático de Luna",
+  created_at: nowSec + 610,
+  private: false,
+  attachments: null,
+});
+estado.conversacionesCw[0].last_non_activity_message_at = nowSec + 610;
+estado.conversacionesCw[0].last_activity_at = nowSec + 610;
+estado.llamadas.length = 0;
+r = await mod.sincronizarTodo({ rapido: true });
+check(
+  "Luna sync delta saliente: mantiene no_leidos intacto (sigue en 2)",
+  r.mensajes_nuevos >= 1 && conv1.no_leidos === 2,
+  `no_leidos=${conv1.no_leidos}, r=${JSON.stringify(r)}`
+);
+
+estado.mensajesCw77.push({
+  id: 909,
+  message_type: 0,
+  content: "Listo, quedo pendiente",
+  created_at: nowSec + 620,
+  private: false,
+  attachments: null,
+});
+estado.conversacionesCw[0].last_non_activity_message_at = nowSec + 620;
+estado.conversacionesCw[0].last_activity_at = nowSec + 620;
+r = await mod.sincronizarTodo({ rapido: true });
+check(
+  "Entrante nuevo tras respuesta de Luna (RPC fallando): suma desde DB sin bajar a 1",
+  conv1.no_leidos >= 2,
+  `no_leidos=${conv1.no_leidos}`
+);
+estado.rpcFalla = false;
 
 console.log(fallos === 0 ? "\n🎉 TODO OK" : `\n💥 ${fallos} fallo(s)`);
 process.exit(fallos === 0 ? 0 : 1);

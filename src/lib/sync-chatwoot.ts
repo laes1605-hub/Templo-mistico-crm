@@ -627,10 +627,14 @@ export function mapMensajeCw(m: any): MensajeMapeado | null {
   let tipoContenido = "texto";
   let urlArchivo: string | null = null;
   const att = Array.isArray(m.attachments) && m.attachments.length > 0 ? m.attachments[0] : null;
+  let esStickerAtt = false;
   if (att) {
     urlArchivo = att.data_url || att.file_url || null;
     if (att.file_type === "audio") tipoContenido = "audio";
-    else if (att.file_type === "image") tipoContenido = "imagen";
+    else if (att.file_type === "sticker") {
+      tipoContenido = "imagen";
+      esStickerAtt = true;
+    } else if (att.file_type === "image") tipoContenido = "imagen";
     else if (att.file_type === "video") tipoContenido = "video";
     else tipoContenido = "archivo";
   }
@@ -647,7 +651,7 @@ export function mapMensajeCw(m: any): MensajeMapeado | null {
   return {
     chatwoot_message_id: String(m.id),
     tipo: esEntrante ? "recibido" : "enviado",
-    contenido: contenido || `[${tipoContenido}]`,
+    contenido: contenido || (esStickerAtt ? "[sticker]" : `[${tipoContenido}]`),
     tipo_contenido: tipoContenido,
     url_archivo: urlArchivo,
     creado_en: fechaISO(m.created_at),

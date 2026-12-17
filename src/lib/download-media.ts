@@ -128,6 +128,18 @@ export function isAudioMessage(msg: any): boolean {
   return false;
 }
 
+/** ¿Es un sticker de WhatsApp? */
+export function isStickerMessage(msg: any): boolean {
+  if (!msg?.url_archivo) return false;
+  const url = String(msg.url_archivo).toLowerCase();
+  const tipo = String(msg.tipo_contenido || "").toLowerCase();
+  const contenido = String(msg.contenido || "").trim().toLowerCase();
+  if (tipo === "sticker" || contenido === "[sticker]") return true;
+  if (url.startsWith("data:image/webp") && (!contenido || contenido === "[imagen]" || contenido === "[sticker]")) return true;
+  if (/\/sticker[-_.]|\.webp($|\?|#)/i.test(url) && (!contenido || contenido === "[imagen]" || contenido === "[sticker]")) return true;
+  return false;
+}
+
 /** ¿Es un mensaje de imagen? */
 export function isImageMessage(msg: any): boolean {
   if (!msg?.url_archivo) return false;

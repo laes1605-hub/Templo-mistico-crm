@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import { Download, X, AlertTriangle, Loader2 } from "lucide-react";
-import { downloadMedia, guessImageFilename } from "../lib/download-media";
+import { downloadMedia, guessImageFilename, urlMediaConCache } from "../lib/download-media";
 
 type Variant = "bubble" | "thumb";
 
@@ -24,11 +24,11 @@ export default function ChatImage({
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [imgSrc, setImgSrc] = useState(src);
+  const [imgSrc, setImgSrc] = useState(() => urlMediaConCache(src));
   const [fallbackTried, setFallbackTried] = useState(false);
 
   useEffect(() => {
-    setImgSrc(src);
+    setImgSrc(urlMediaConCache(src));
     setFallbackTried(false);
   }, [src]);
 

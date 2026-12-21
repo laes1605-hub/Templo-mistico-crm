@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { supabaseAdmin } from "../../../../lib/supabase-admin";
 import { estadoDeAdjunto, ingerirAdjunto, nombreBaseDeTipo, necesitaIngesta, tipoDesdeMime } from "../../../../lib/media-ingest";
+import { almacenamientoExternoConfigurado } from "../../../../lib/s3-storage";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -56,11 +57,21 @@ function limitar(valor: unknown, maximo: number, porDefecto: number): number {
   return Math.min(Math.round(n), maximo);
 }
 
-/** Filas que de verdad se pueden copiar (mismo criterio que la migración). */
-function filasPendientes(filas: FilaMensaje[]): FilaMensaje[] {
-  return filas.filter(
-    (f) => necesitaIngesta(f.url_archivo) && !TIPOS_EXCLUIDOS.has(String(f.tipo_contenido || "").toLowerCase())
-  );
+/** Filas que de verdad se pueden copiar (mismo criterio que la migración).
+ *  Si no hay almacenamiento S3/R2 externo configurado, NO copiamos URLs de
+ *  Chatwoot/Evolution a Supabase Storage (esas ya viven en el VPS propio y el
+ *  CDN de Vercel las cachea vía /api/media/download sin gastar Egress de Supabase);
+ *  en ese modo sólo migramos base64 incrustado (`data:`) que infla la BD.
+ */
+function filasPendientes(filas: FilaMensaje[], forzarExternos = false): FilaMensaje[] {
+  const s3Activo = almacenamientoExternoConfigurado();
+  return filas.filter((f) => {
+    if (TIPOS_EXCLUIDOS.has(String(f.tipo_contenido || "").toLowerCase())) return false;
+    const estado = estadoDeAdjunto(f.url_archivo);
+    if (estado === "incrustado") return true;
+    if (estado === "externo") return s3Activo || forzarExternos;
+    return false;
+  });
 }
 
 /**
@@ -183,7 +194,8 @@ export async function POST(req: Request) {
     const filas = await candidatas({ ids, conversacionIds, limite, dias });
     // Solo se copia lo que de verdad lo necesita; si el cliente pidió IDs
     // concretos (mensaje recién llegado) se respeta ese orden.
-    const pendientes = filasPendientes(filas);
+    const forzarExternos = body?.forzarSupabase === true;
+    const pendientes = filasPendientes(filas, forzarExternos);
     const aMigrar = ids.length > 0 ? pendientes.slice(0, ids.length) : pendientes.slice(0, limite);
 
     const resultado = await migrarFilas(aMigrar, inicio);
@@ -225,7 +237,13 @@ export async function GET(req: Request) {
     const { pendientes, mas } = await contarPendientes(desde);
     // Mismo nombre que devuelve el POST (`quedanMas`): un solo vocabulario para
     // quien consulta el contador, incluido scripts/medir-adjuntos.mjs.
-    return NextResponse.json({ ok: true, pendientes, quedanMas: mas, desde });
+    return NextResponse.json({
+      ok: true,
+      pendientes,
+      quedanMas: mas,
+      desde,
+      almacenamiento: almacenamientoExternoConfigurado() ? "s3" : "supabase",
+    });
   } catch (e: any) {
     return NextResponse.json({ ok: false, error: e?.message || "Error contando adjuntos." }, { status: 500 });
   }

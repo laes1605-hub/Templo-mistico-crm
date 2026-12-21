@@ -7,6 +7,7 @@ import {
   obtenerAdjunto,
   pedirTurnoDeDescarga,
   PRIORIDAD_DESCARGA,
+  urlMediaConCache,
   type PrestamoAdjunto,
   type PrioridadDescarga,
 } from "../lib/download-media";
@@ -459,7 +460,7 @@ export default function VoiceNotePlayer({ src, isMe }: { src: string; isMe: bool
       if (esUrlDirecta(src) && audio && !falloDirectoRef.current) {
         reproduciendoDirectoRef.current = true;
         audio.preload = "auto";
-        audio.src = src;
+        audio.src = urlMediaConCache(src);
         audio
           .play()
           .then(() => {

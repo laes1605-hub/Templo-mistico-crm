@@ -1,14 +1,8 @@
 import { NextResponse } from "next/server";
-import { supabaseAdmin } from "../../../../lib/supabase-admin";
-import { CARPETA_RESPUESTAS_RAPIDAS, extensionPorMime, parsearDataUri } from "../../../../lib/media-format";
+import { CARPETA_RESPUESTAS_RAPIDAS, parsearDataUri, subirMediaAStorage } from "../../../../lib/media-storage";
 import { md5Hex } from "../../../../lib/md5";
 
 export const dynamic = "force-dynamic";
-
-function sanitizarNombre(nombre: string, ext: string): string {
-  const base = (nombre || "respuesta-rapida").replace(/[^\w\sáéíóúñüÁÉÍÓÚÑ-]/g, "").trim().slice(0, 50) || "respuesta-rapida";
-  return `${base}.${ext}`;
-}
 
 export async function POST(req: Request) {
   try {
@@ -24,20 +18,14 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "dataUri inválido" }, { status: 400 });
     }
     const hash = hashHint || md5Hex(parsed.bytes);
-    const ext = extensionPorMime(parsed.mime);
-    const path = `${CARPETA_RESPUESTAS_RAPIDAS}/${hash}.${ext}`;
 
-    // Upsert idempotente por hash
-    const { error: upErr } = await supabaseAdmin.storage
-      .from("media-mensajes")
-      .upload(path, parsed.bytes, { contentType: parsed.mime, upsert: true });
-
-    if (upErr) {
-      return NextResponse.json({ error: upErr.message, url: null, hash }, { status: 500 });
+    const url = await subirMediaAStorage(parsed.bytes, parsed.mime, titulo, {
+      carpeta: CARPETA_RESPUESTAS_RAPIDAS,
+      hash,
+    });
+    if (!url) {
+      return NextResponse.json({ error: "No se pudo subir la respuesta rápida a Storage", url: null, hash }, { status: 500 });
     }
-
-    const { data: pub } = supabaseAdmin.storage.from("media-mensajes").getPublicUrl(path);
-    const url = pub?.publicUrl || null;
 
     return NextResponse.json({ url, hash });
   } catch (e: any) {

@@ -103,9 +103,22 @@ export function esDataUri(valor: unknown): valor is string {
   return typeof valor === "string" && valor.startsWith("data:");
 }
 
-/** ¿El contenido ya apunta a Supabase Storage en vez de traer el base64 dentro? */
+/** ¿El contenido ya apunta a Storage (externo S3/R2 o Supabase) en vez de traer el base64 dentro? */
 export function esUrlDeStorage(valor: unknown): valor is string {
-  return typeof valor === "string" && /^https?:\/\/[^/]+\/storage\/v1\/object\/public\//i.test(valor);
+  if (typeof valor !== "string" || !/^https?:\/\//i.test(valor)) return false;
+  if (/^https?:\/\/[^/]+\/storage\/v1\/object\/public\//i.test(valor)) return true;
+  if (typeof process !== "undefined" && process.env) {
+    for (const k of [
+      "MEDIA_S3_PUBLIC_URL",
+      "R2_PUBLIC_URL",
+      "S3_PUBLIC_URL",
+      "NEXT_PUBLIC_MEDIA_PUBLIC_URL",
+    ]) {
+      const base = (process.env[k] || "").trim().replace(/\/$/, "");
+      if (base && valor.startsWith(`${base}/`)) return true;
+    }
+  }
+  return false;
 }
 
 /** Ruta del objeto dentro del bucket a partir de su URL pública. */

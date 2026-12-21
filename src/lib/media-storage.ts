@@ -1,18 +1,29 @@
 import { supabaseAdmin } from "./supabase-admin";
-import { BUCKET_MEDIA, type OpcionesRuta, parsearDataUri, subirBytesAStorage } from "./media-format";
+import {
+  BUCKET_MEDIA,
+  type OpcionesRuta,
+  borrarObjetoDelBucket,
+  parsearDataUri,
+  rutaDeObjeto,
+  subirBytesAStorage,
+} from "./media-format";
+import {
+  almacenamientoExternoConfigurado,
+  borrarObjetoDeS3,
+  esUrlDeAlmacenamientoExterno,
+  obtenerConfigS3,
+  subirBytesAS3,
+} from "./s3-storage";
 
 /**
- * Subida de adjuntos al bucket `media-mensajes` desde el SERVIDOR.
+ * Subida de adjuntos desde el SERVIDOR.
  *
- * Antes estos archivos se guardaban como data-URI base64 dentro de
- * `mensajes.url_archivo`, lo que multiplicaba el Egress: cada refetch del chat
- * y cada evento realtime volvía a transmitir los megabytes del adjunto. Con
- * Storage, en la tabla queda solo una URL corta y el archivo se descarga
- * únicamente cuando se reproduce/abre (y el navegador lo cachea).
- *
- * Los helpers puros (parsear data-URIs, rutas del bucket, detección de MIME)
- * viven en `media-format.ts` porque el teléfono también los necesita y allí no
- * hay ni `Buffer` ni service role.
+ * Prioridad de almacenamiento:
+ *   1. Si está configurado un bucket S3-compatible / Cloudflare R2 / MinIO
+ *      (`MEDIA_S3_ENDPOINT`, `MEDIA_S3_ACCESS_KEY_ID`, etc.), se sube allí
+ *      para que el Egress sea 0 GB en Supabase.
+ *   2. De lo contrario, se usa el bucket `media-mensajes` de Supabase Storage
+ *      (servido luego con caché de CDN vía `/api/media/download`).
  */
 
 export {
@@ -25,8 +36,11 @@ export {
   mimeDesdeUrl,
   nombreDesdeUrl,
   parsearDataUri,
+  rutaDeObjeto,
   rutaEnBucket,
 } from "./media-format";
+
+export { almacenamientoExternoConfigurado, esUrlDeAlmacenamientoExterno } from "./s3-storage";
 
 export async function subirMediaAStorage(
   bytes: Uint8Array,
@@ -34,7 +48,22 @@ export async function subirMediaAStorage(
   nombreBase = "adjunto",
   opciones: OpcionesRuta = {}
 ): Promise<string | null> {
-  return subirBytesAStorage(supabaseAdmin, bytes, mime, { ...opciones, nombreBase });
+  const opts: OpcionesRuta = { ...opciones, nombreBase };
+  if (almacenamientoExternoConfigurado()) {
+    const ruta = rutaDeObjeto(mime, opts);
+    const urlS3 = await subirBytesAS3(bytes, mime, ruta);
+    if (urlS3) return urlS3;
+  }
+  return subirBytesAStorage(supabaseAdmin, bytes, mime, opts);
+}
+
+/** Borra un adjunto tanto si vive en S3/R2 externo como en Supabase Storage. */
+export async function borrarMediaDeStorage(url: string): Promise<boolean> {
+  if (!url) return false;
+  if (esUrlDeAlmacenamientoExterno(url)) {
+    return borrarObjetoDeS3(url);
+  }
+  return borrarObjetoDelBucket(supabaseAdmin as any, url);
 }
 
 /**
@@ -48,14 +77,16 @@ export async function dataUriAStorage(dataUri: string, nombreBase = "adjunto"): 
   return url || dataUri;
 }
 
+// Caché en memoria (LRU sencillo) para evitar descargar repetidamente desde
+// Supabase Storage el mismo audio/imagen cuando se envía la misma respuesta rápida.
+const MAX_CACHE_ENTRADAS = 24;
+const MAX_CACHE_BYTES = 2 * 1024 * 1024;
+const CACHE_TTL_MS = 15 * 60_000;
+const cacheAdjuntos = new Map<string, { bytes: Uint8Array; mime: string; expira: number }>();
+
 /**
- * Descarga un adjunto que YA está en Storage, validando que la URL pertenezca
- * al bucket público del proyecto (no se puede usar esta ruta para que el
- * servidor le pida archivos a hosts ajenos).
- *
- * Se usa al enviar una respuesta rápida: el teléfono manda sólo la URL y el
- * servidor lee los bytes dentro de la misma región de Supabase, en vez de
- * bajar 6 MB al celular y volver a subirlos.
+ * Descarga un adjunto que YA está en Storage (S3/R2 o Supabase Storage),
+ * validando el origen para evitar SSRF.
  */
 export async function descargarAdjuntoDeStorage(
   url: string
@@ -65,8 +96,20 @@ export async function descargarAdjuntoDeStorage(
     const origenLocal = new URL(
       process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || "https://zcljlddtcoyfyvshlyfk.supabase.co"
     );
-    if (destino.origin !== origenLocal.origin) return null;
-    if (!destino.pathname.startsWith(`/storage/v1/object/public/${BUCKET_MEDIA}/`)) return null;
+    const esSupabaseLocal =
+      destino.origin === origenLocal.origin &&
+      destino.pathname.startsWith(`/storage/v1/object/public/${BUCKET_MEDIA}/`);
+    const cfgS3 = obtenerConfigS3();
+    const esExternoS3 = Boolean(cfgS3 && url.startsWith(`${cfgS3.publicUrl}/`));
+
+    if (!esSupabaseLocal && !esExternoS3) return null;
+
+    const ahora = Date.now();
+    const hit = cacheAdjuntos.get(url);
+    if (hit && hit.expira > ahora) {
+      return { bytes: hit.bytes, mime: hit.mime };
+    }
+    if (hit) cacheAdjuntos.delete(url);
 
     const respuesta = await fetch(destino.toString());
     if (!respuesta.ok) {
@@ -75,8 +118,17 @@ export async function descargarAdjuntoDeStorage(
     }
     const bytes = new Uint8Array(await respuesta.arrayBuffer());
     if (!bytes.length) return null;
-    const mime = (respuesta.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-    return { bytes, mime: mime || "application/octet-stream" };
+    const mime = (respuesta.headers.get("content-type") || "").split(";")[0].trim().toLowerCase() || "application/octet-stream";
+
+    if (bytes.byteLength <= MAX_CACHE_BYTES) {
+      if (cacheAdjuntos.size >= MAX_CACHE_ENTRADAS) {
+        const primeraClave = cacheAdjuntos.keys().next().value;
+        if (primeraClave) cacheAdjuntos.delete(primeraClave);
+      }
+      cacheAdjuntos.set(url, { bytes, mime, expira: ahora + CACHE_TTL_MS });
+    }
+
+    return { bytes, mime };
   } catch (e: any) {
     console.error("[media] No se pudo descargar el adjunto de Storage:", e?.message || e);
     return null;

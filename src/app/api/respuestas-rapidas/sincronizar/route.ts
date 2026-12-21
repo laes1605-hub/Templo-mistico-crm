@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { supabaseAdmin } from "../../../../lib/supabase-admin";
-import { CARPETA_RESPUESTAS_RAPIDAS, esDataUri, extensionPorMime, parsearDataUri } from "../../../../lib/media-format";
+import { CARPETA_RESPUESTAS_RAPIDAS, esDataUri, parsearDataUri, subirMediaAStorage } from "../../../../lib/media-storage";
 import { md5Hex } from "../../../../lib/md5";
 import {
   esDuplicado,
@@ -58,16 +58,13 @@ async function publicarContenido(fila: FilaRespuestaRapida): Promise<FilaRespues
   if (!parseado) return fila;
 
   const hash = fila.hash_bytes || md5Hex(parseado.bytes);
-  const ext = extensionPorMime(parseado.mime);
-  const path = `${CARPETA_RESPUESTAS_RAPIDAS}/${hash}.${ext}`;
-  const { error } = await supabaseAdmin.storage.from("media-mensajes").upload(path, parseado.bytes, {
-    contentType: parseado.mime,
-    upsert: true,
+  const urlPublica = await subirMediaAStorage(parseado.bytes, parseado.mime, fila.titulo || "respuesta-rapida", {
+    carpeta: CARPETA_RESPUESTAS_RAPIDAS,
+    hash,
   });
-  if (error) return { ...fila, hash_bytes: hash };
+  if (!urlPublica) return { ...fila, hash_bytes: hash };
 
-  const { data: pub } = supabaseAdmin.storage.from("media-mensajes").getPublicUrl(path);
-  return { ...fila, contenido: pub?.publicUrl || fila.contenido, hash_bytes: hash };
+  return { ...fila, contenido: urlPublica, hash_bytes: hash };
 }
 
 export async function POST(req: Request) {

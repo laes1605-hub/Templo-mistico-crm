@@ -97,7 +97,7 @@ async function columnasDe(tabla: string): Promise<Set<string> | null> {
         );
       }
     }
-    cacheColumnas = { expira: ahora + 5 * 60_000, tablas };
+    cacheColumnas = { expira: ahora + 60 * 60_000, tablas };
   }
   return cacheColumnas.tablas[tabla.toLowerCase()] || null;
 }

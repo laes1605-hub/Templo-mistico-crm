@@ -1151,6 +1151,11 @@ type ConvSb = {
   ultimo_leido_en: string | null;
 };
 
+let cacheMapaEvo: {
+  expira: number;
+  mapa: Map<string, ConvSb & { clientes?: { id?: string; foto_url?: string | null } | null }>;
+} | null = null;
+
 async function asegurarClienteYConversacion(opts: {
   telefono: string;
   display: string;
@@ -1321,8 +1326,10 @@ async function asegurarClienteYConversacion(opts: {
       body: JSON.stringify([nuevaConv]),
     });
     if (insConv.ok && Array.isArray(insConv.json) && insConv.json.length > 0) {
+      cacheMapaEvo = null;
       return insConv.json[0] as ConvSb;
     }
+    cacheMapaEvo = null;
     const rRe = await sbFetch(
       `/conversaciones?cliente_id=eq.${encodeURIComponent(clienteId)}&select=id,cliente_id,numero_whatsapp,fuente,ultimo_mensaje,ultimo_mensaje_en,ultimo_entrante_en,no_leidos,ultimo_leido_en&limit=1`
     );
@@ -1351,6 +1358,9 @@ async function asegurarClienteYConversacion(opts: {
       headers: { Prefer: "return=minimal" },
       body: JSON.stringify(await depurar("conversaciones", cambiosConv)),
     });
+    if (cambiosConv.ultimo_mensaje !== undefined) conv.ultimo_mensaje = cambiosConv.ultimo_mensaje;
+    if (cambiosConv.ultimo_mensaje_en !== undefined) conv.ultimo_mensaje_en = cambiosConv.ultimo_mensaje_en;
+    if (cambiosConv.ultimo_entrante_en !== undefined) conv.ultimo_entrante_en = cambiosConv.ultimo_entrante_en;
   }
 
   return conv;
@@ -1972,22 +1982,33 @@ export async function sincronizarEvolutionDirecto(opciones: {
     const chats = chatsRaw.slice(0, topeChats);
     res.conversaciones_recorridas = chats.length;
 
-    // Cargar mapa rápido de conversaciones en Supabase (1 sola consulta, incluye foto actual del cliente)
-    const rSb = await sbFetch(
-      `/conversaciones?select=id,cliente_id,numero_whatsapp,fuente,ultimo_mensaje,ultimo_mensaje_en,ultimo_entrante_en,no_leidos,ultimo_leido_en,clientes(id,foto_url)&order=ultimo_mensaje_en.desc.nullslast&limit=1000`
-    );
-    const mapaPorTelefono = new Map<string, ConvSb & { clientes?: { id?: string; foto_url?: string | null } | null }>();
-    for (const row of Array.isArray(rSb.json) ? rSb.json : []) {
-      const rawNum = String(row?.numero_whatsapp || "").trim();
-      if (!rawNum) continue;
-      const claves = rawNum.includes("@")
-        ? [rawNum]
-        : [normalizarTelefono(rawNum)].filter(Boolean);
-      for (const k of claves) {
-        const previo = mapaPorTelefono.get(k);
-        if (!previo || row.fuente === "evolution") {
-          mapaPorTelefono.set(k, row as ConvSb);
+    // Cargar mapa rápido de conversaciones en Supabase (cacheado 45 s en modo rápido
+    // para evitar bajar 1.000 filas + join clientes en cada sondeo y disparar el Egress).
+    const usarCacheEvo = Boolean(opciones.rapido && !opciones.completa);
+    let mapaPorTelefono: Map<string, ConvSb & { clientes?: { id?: string; foto_url?: string | null } | null }>;
+    if (usarCacheEvo && cacheMapaEvo && cacheMapaEvo.expira > Date.now()) {
+      mapaPorTelefono = cacheMapaEvo.mapa;
+    } else {
+      const limiteMapa = opciones.rapido ? 250 : 1000;
+      const rSb = await sbFetch(
+        `/conversaciones?select=id,cliente_id,numero_whatsapp,fuente,ultimo_mensaje,ultimo_mensaje_en,ultimo_entrante_en,no_leidos,ultimo_leido_en,clientes(id,foto_url)&order=ultimo_mensaje_en.desc.nullslast&limit=${limiteMapa}`
+      );
+      mapaPorTelefono = new Map<string, ConvSb & { clientes?: { id?: string; foto_url?: string | null } | null }>();
+      for (const row of Array.isArray(rSb.json) ? rSb.json : []) {
+        const rawNum = String(row?.numero_whatsapp || "").trim();
+        if (!rawNum) continue;
+        const claves = rawNum.includes("@")
+          ? [rawNum]
+          : [normalizarTelefono(rawNum)].filter(Boolean);
+        for (const k of claves) {
+          const previo = mapaPorTelefono.get(k);
+          if (!previo || row.fuente === "evolution") {
+            mapaPorTelefono.set(k, row as ConvSb);
+          }
         }
+      }
+      if (usarCacheEvo) {
+        cacheMapaEvo = { expira: Date.now() + 45_000, mapa: mapaPorTelefono };
       }
     }
 

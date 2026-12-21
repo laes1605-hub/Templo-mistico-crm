@@ -68,7 +68,7 @@ function transpilar(origenRel, destinoRel) {
   return destino;
 }
 
-const LIB = ["md5", "media-format", "respuestas-rapidas-fila", "respuestas-rapidas", "webm-to-ogg", "audio-download", "download-media"];
+const LIB = ["md5", "media-format", "s3-storage", "media-storage", "respuestas-rapidas-fila", "respuestas-rapidas", "webm-to-ogg", "audio-download", "download-media"];
 for (const nombre of LIB) transpilar(`src/lib/${nombre}.ts`, `lib/${nombre}.mjs`);
 
 // El cliente real de Supabase se sustituye por el backend simulado de abajo:

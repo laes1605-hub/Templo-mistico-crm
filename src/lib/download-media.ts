@@ -300,6 +300,32 @@ export async function obtenerAdjunto(
   };
 }
 
+/** ¿La URL apunta al bucket público de Supabase Storage? */
+export function esUrlSupabaseStorage(url: string): boolean {
+  return /^https?:\/\/[^/]+\.supabase\.co\/storage\/v1\/object\/public\//i.test(String(url || ""));
+}
+
+/**
+ * Redirige las URLs de Supabase Storage a través del proxy cacheado por el CDN
+ * de Vercel (`/api/media/download?url=...` con `s-maxage=31536000`), evitando
+ * consumir Egress de Supabase en cada vista o reproducción.
+ * URLs externas (Cloudflare R2/S3, Chatwoot, data:, blob:) quedan intactas.
+ */
+export function urlMediaConCache(url: string): string {
+  const valor = String(url || "");
+  if (!valor || valor.startsWith("data:") || valor.startsWith("blob:")) return valor;
+  if (valor.includes("/api/media/download")) return valor;
+  if (
+    esUrlSupabaseStorage(valor) &&
+    typeof window !== "undefined" &&
+    /^https?:$/.test(window.location?.protocol || "") &&
+    process.env.NEXT_PUBLIC_PROXY_SUPABASE_STORAGE !== "0"
+  ) {
+    return `/api/media/download?url=${encodeURIComponent(valor)}`;
+  }
+  return valor;
+}
+
 /** ¿La URL se puede usar directo en un <audio>/<img> (streaming del navegador)? */
 export function esUrlDirecta(url: string): boolean {
   const valor = String(url || "");
@@ -336,6 +362,12 @@ async function blobFromProxy(url: string): Promise<Blob> {
 export async function resolveMediaBlob(url: string): Promise<Blob> {
   if (!url) throw new Error("No hay archivo para descargar.");
   if (url.startsWith("data:")) return blobFromDataUri(url);
+
+  // Supabase Storage: ir por el proxy cacheado del CDN (Vercel) en vez de
+  // pedir directo a supabase.co y quemar el límite de Egress de Supabase.
+  if (esUrlSupabaseStorage(url) && process.env.NEXT_PUBLIC_PROXY_SUPABASE_STORAGE !== "0") {
+    return blobFromProxy(url);
+  }
 
   try {
     const res = await fetch(url, { mode: "cors" });

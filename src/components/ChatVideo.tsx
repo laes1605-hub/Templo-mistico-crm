@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { Download, Loader2, Video as VideoIcon } from "lucide-react";
-import { downloadMedia, guessFilename } from "../lib/download-media";
+import { downloadMedia, guessFilename, urlMediaConCache } from "../lib/download-media";
 
 export default function ChatVideo({
   src,
@@ -15,6 +15,7 @@ export default function ChatVideo({
 }) {
   const [busy, setBusy] = useState(false);
   const name = filename || guessFilename(src, "video-cliente.mp4");
+  const mediaSrc = urlMediaConCache(src);
 
   const handleDownload = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -24,7 +25,7 @@ export default function ChatVideo({
     try {
       await downloadMedia(src, name);
     } catch {
-      window.open(src, "_blank", "noopener,noreferrer");
+      window.open(mediaSrc, "_blank", "noopener,noreferrer");
     } finally {
       setBusy(false);
     }
@@ -33,7 +34,7 @@ export default function ChatVideo({
   return (
     <div className="space-y-1.5 relative group" onClick={(e) => e.stopPropagation()}>
       <video
-        src={src}
+        src={mediaSrc}
         controls
         preload="metadata"
         playsInline

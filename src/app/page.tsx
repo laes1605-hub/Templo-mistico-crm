@@ -10,7 +10,7 @@ import ChatFile from "../components/ChatFile";
 import EmojiStickerPicker, { type SelectedStickerPayload } from "../components/EmojiStickerPicker";
 import CerebroPanel from "../components/CerebroPanel";
 import AjustesPanel from "../components/AjustesPanel";
-import { downloadMany, guessImageFilename, guessFilename, isImageMessage, isAudioMessage, isVideoMessage, isFileMessage, isStickerMessage, saveAudioFiles } from "../lib/download-media";
+import { downloadMany, guessImageFilename, guessFilename, isImageMessage, isAudioMessage, isVideoMessage, isFileMessage, isStickerMessage, saveAudioFiles, urlMediaConCache } from "../lib/download-media";
 import { audioMensajeToArchivo } from "../lib/audio-download";
 import {
   type RespuestaRapida,
@@ -571,24 +571,22 @@ export default function CRMApp() {
     // cualquier mensaje que no haya pasado por Chatwoot.
     sincronizarConEvolution({ silencioso: true, completa: true, presupuesto: 7 });
 
-    // Y aprovechar el rato libre para copiar a Storage los adjuntos recientes
-    // que todavía viven en Chatwoot (unas pocas copias por sesión; el resto se
-    // copia al abrir cada chat o cuando entra un mensaje nuevo).
+    // En segundo plano: migrar adjuntos base64 incrustados (o copiar a R2/S3 si
+    // está configurado almacenamiento externo).
     const ingestaTimer = setTimeout(() => {
-      void optimizarAdjuntosEnBucle();
-    }, 6000);
+      void optimizarAdjuntosEnBucle(2);
+    }, 10_000);
 
-    // Refrescos de lista con mini-debounce: una ráfaga de eventos (mensaje +
-    // resumen de conversación + cliente) produce UN solo refetch ~1500 ms
-    // después, no tres seguidos. El mensaje en sí no espera: lo pinta el
-    // realtime de `mensajes` o el refetch directo del sondeo del chat abierto.
+    // Refrescos de lista con debounce: una ráfaga de eventos (mensaje +
+    // resumen de conversación + cliente) produce UN solo refetch en caso de
+    // INSERT/DELETE; los UPDATE se aplican directo en memoria sin bajar 1.000 filas.
     let refrescoTimer: ReturnType<typeof setTimeout> | null = null;
     const refrescarLista = () => {
       if (refrescoTimer) clearTimeout(refrescoTimer);
       refrescoTimer = setTimeout(() => {
         refrescoTimer = null;
         fetchConversaciones(false);
-      }, 300);
+      }, 1200);
     };
 
     let clientesTimer: ReturnType<typeof setTimeout> | null = null;
@@ -597,12 +595,92 @@ export default function CRMApp() {
       clientesTimer = setTimeout(() => {
         clientesTimer = null;
         fetchTodosClientes();
-      }, 2000);
+      }, 2500);
     };
 
-    const convSub = supabase.channel("r-conv").on("postgres_changes", { event: "*", schema: "public", table: "conversaciones" }, () => refrescarLista()).subscribe();
-    const cliSub = supabase.channel("r-cli").on("postgres_changes", { event: "*", schema: "public", table: "clientes" }, () => { refrescarLista(); refrescarClientes(); }).subscribe();
-    const pagSub = supabase.channel("r-pag").on("postgres_changes", { event: "*", schema: "public", table: "pagos" }, fetchTodosPagos).subscribe();
+    let pagosTimer: ReturnType<typeof setTimeout> | null = null;
+    const refrescarPagos = () => {
+      if (pagosTimer) clearTimeout(pagosTimer);
+      pagosTimer = setTimeout(() => {
+        pagosTimer = null;
+        fetchTodosPagos();
+      }, 1500);
+    };
+
+    const convSub = supabase
+      .channel("r-conv")
+      .on("postgres_changes", { event: "*", schema: "public", table: "conversaciones" }, (payload: any) => {
+        if (payload?.eventType === "UPDATE" && payload?.new?.id) {
+          const nueva = payload.new;
+          setConversaciones((prev) => {
+            const idx = prev.findIndex(
+              (c: any) => c.id === nueva.id || (Array.isArray(c.all_conv_ids) && c.all_conv_ids.includes(nueva.id))
+            );
+            if (idx < 0) return prev;
+            const actual = prev[idx];
+            const esMerged = Array.isArray(actual.all_conv_ids) && actual.all_conv_ids.length > 1;
+            const noLeidosActualizado =
+              !esMerged && actual.id === nueva.id
+                ? nueva.no_leidos
+                : nueva.no_leidos === 0
+                  ? 0
+                  : Math.max(Number(actual.no_leidos) || 0, Number(nueva.no_leidos) || 0);
+            const actualizada = {
+              ...actual,
+              ...nueva,
+              // Conservar id principal, contador combinado y lista unificada si es chat fusionado
+              id: actual.id,
+              no_leidos: noLeidosActualizado,
+              clientes: actual.clientes,
+              all_conv_ids: actual.all_conv_ids,
+            };
+            const copia = [...prev];
+            copia[idx] = actualizada;
+            if (actual.ultimo_mensaje_en !== nueva.ultimo_mensaje_en) {
+              copia.sort(
+                (a: any, b: any) =>
+                  (Date.parse(b.ultimo_mensaje_en || "") || 0) - (Date.parse(a.ultimo_mensaje_en || "") || 0)
+              );
+            }
+            return copia;
+          });
+          setSelectedConv((prev: any) => {
+            if (!prev) return prev;
+            const coincide = prev.id === nueva.id || (Array.isArray(prev.all_conv_ids) && prev.all_conv_ids.includes(nueva.id));
+            if (!coincide) return prev;
+            return { ...prev, ...nueva, id: prev.id, clientes: prev.clientes, all_conv_ids: prev.all_conv_ids };
+          });
+          return;
+        }
+        refrescarLista();
+      })
+      .subscribe();
+
+    const cliSub = supabase
+      .channel("r-cli")
+      .on("postgres_changes", { event: "*", schema: "public", table: "clientes" }, (payload: any) => {
+        if (payload?.eventType === "UPDATE" && payload?.new?.id) {
+          const cli = payload.new;
+          setConversaciones((prev) =>
+            prev.map((c: any) =>
+              c.cliente_id === cli.id || c.clientes?.id === cli.id ? { ...c, clientes: { ...(c.clientes || {}), ...cli } } : c
+            )
+          );
+          setTodosClientes((prev) => prev.map((x: any) => (x.id === cli.id ? { ...x, ...cli } : x)));
+          setClienteActual((prev: any) => (prev && prev.id === cli.id ? { ...prev, ...cli } : prev));
+          setSelectedConv((prev: any) =>
+            prev && (prev.cliente_id === cli.id || prev.clientes?.id === cli.id)
+              ? { ...prev, clientes: { ...(prev.clientes || {}), ...cli } }
+              : prev
+          );
+          return;
+        }
+        refrescarLista();
+        refrescarClientes();
+      })
+      .subscribe();
+
+    const pagSub = supabase.channel("r-pag").on("postgres_changes", { event: "*", schema: "public", table: "pagos" }, refrescarPagos).subscribe();
     const tarSub = supabase.channel("r-tar").on("postgres_changes", { event: "*", schema: "public", table: "tareas" }, fetchTodasTareas).subscribe();
     const pipeSub = supabase.channel("r-pipe").on("postgres_changes", { event: "*", schema: "public", table: "pipeline_etapas" }, () => {
       fetchPipelineEtapas();
@@ -620,6 +698,7 @@ export default function CRMApp() {
     return () => {
       if (refrescoTimer) clearTimeout(refrescoTimer);
       if (clientesTimer) clearTimeout(clientesTimer);
+      if (pagosTimer) clearTimeout(pagosTimer);
       if (ingestaTimer) clearTimeout(ingestaTimer);
       clearTimeout(unificarTimer);
       supabase.removeChannel(convSub);
@@ -917,10 +996,13 @@ export default function CRMApp() {
           });
           if (getNotifPref()) reproducirPopAviso();
         }
-        // El adjunto acaba de entrar en Chatwoot: se copia a Storage YA, en
-        // segundo plano, para que cuando el operador abra el chat el audio ya
-        // esté en el CDN y suene al instante (antes esperaba 15-20 s al proxy).
-        if (msg.id && msg.url_archivo) {
+        // Sólo copiar adjuntos en segundo plano si vienen como data: base64
+        // (para aliviar la BD) o si hay almacenamiento externo S3/R2 configurado.
+        if (
+          msg.id &&
+          msg.url_archivo &&
+          (String(msg.url_archivo).startsWith("data:") || Boolean(process.env.NEXT_PUBLIC_MEDIA_PUBLIC_URL))
+        ) {
           void optimizarAdjuntos({ ids: [String(msg.id)], limite: 1 });
         }
       })
@@ -1762,10 +1844,13 @@ export default function CRMApp() {
   const continuacionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   /** Refresca en delta los mensajes recientes del chat abierto (sin re-bajar todo). */
-  async function refrescarMensajesDelta(convAbierta: any) {
+  async function refrescarMensajesDelta(convAbierta: any, baseMensajes?: any[]) {
     if (!convAbierta) return;
     const idsConv = convAbierta.all_conv_ids || [convAbierta.id];
-    const actuales = mensajesRef.current;
+    const idsSet = new Set(idsConv.map(String));
+    const actuales = Array.isArray(baseMensajes)
+      ? baseMensajes
+      : (mensajesRef.current || []).filter((m: any) => idsSet.has(String(m?.conversacion_id)));
     const ultimoTs = actuales.length > 0
       ? Math.max(...actuales.map((m: any) => Date.parse(m.creado_en) || 0))
       : 0;
@@ -1777,8 +1862,12 @@ export default function CRMApp() {
     if (ultimoTs > 0) q = q.gt("creado_en", new Date(ultimoTs - 5 * 60_000).toISOString());
     const { data: msgs } = await q;
     if (msgs && msgs.length > 0) {
+      const claveTarget = claveCacheConv(convAbierta);
+      const claveActual = claveCacheConv(selectedConvRef.current);
+      if (claveTarget && claveActual && claveTarget !== claveActual) return;
       setMensajes((prev) => {
-        const porId = new Map<string, any>(prev.map((m: any) => [String(m.id), m]));
+        const base = prev.length > 0 ? prev : actuales;
+        const porId = new Map<string, any>(base.map((m: any) => [String(m.id), m]));
         let cambio = false;
         for (const n of msgs) {
           const clave = String(n.id);
@@ -2045,6 +2134,15 @@ export default function CRMApp() {
     window.addEventListener("keydown", registrarActividad, { passive: true });
     window.addEventListener("touchstart", registrarActividad, { passive: true });
 
+    const realtimeConectado = () => {
+      try {
+        const rt: any = (supabase as any).realtime;
+        return Boolean(rt && typeof rt.connectionState === "function" && rt.connectionState() === "joined");
+      } catch {
+        return false;
+      }
+    };
+
     const reconectarRealtimeSiCerrado = () => {
       try {
         const rt: any = (supabase as any).realtime;
@@ -2069,21 +2167,27 @@ export default function CRMApp() {
       reconectarRealtimeSiCerrado();
       void sincronizarConChatwoot({ silencioso: true, rapido: true });
       void sincronizarConEvolution({ silencioso: true, rapido: true });
-      // Red de seguridad anti-realtime-muerto: si el websocket de Supabase no
-      // llegó (típico en la APK), la bandeja se repinta sola cada ~60 s aunque
-      // el sondeo no haya reportado nada nuevo.
+      // Red de seguridad anti-realtime-muerto: si Realtime está vivo, sólo
+      // refresca toda la bandeja cada ~5 min (15 tics de 20 s). Si Realtime no
+      // está conectado, refresca cada ~60 s (3 tics).
       ticsDesdeRefresco += 1;
-      if (ticsDesdeRefresco >= 5) {
+      const topeTics = realtimeConectado() ? 15 : 3;
+      if (ticsDesdeRefresco >= topeTics) {
         ticsDesdeRefresco = 0;
         fetchConversaciones(false);
       }
     };
+    let ticsChat = 0;
     const ticChatAbierto = () => {
       if (!visible() || !enLinea()) return;
       const conv = selectedConvRef.current;
       if (!conv) return;
       const inactivo = Date.now() - ultimaActividad > 120_000;
       if (inactivo && Math.random() > 0.2) return;
+      // Con Realtime conectado y webhooks activos, el chat abierto sólo se
+      // sondea cada ~20 s como respaldo; si Realtime está caído, cada 10 s.
+      ticsChat += 1;
+      if (realtimeConectado() && ticsChat % 2 === 1) return;
       const idsConv = idsChatwootDeConv(conv);
       if (idsConv) {
         void sincronizarConChatwoot({
@@ -2109,8 +2213,8 @@ export default function CRMApp() {
         });
       }
     };
-    const t1 = setInterval(ticBandeja, 5_000);
-    const t2 = setInterval(ticChatAbierto, 2_500);
+    const t1 = setInterval(ticBandeja, 20_000);
+    const t2 = setInterval(ticChatAbierto, 10_000);
     // Respaldo: una pasada completa ocasional (atrapa chats que bajaron de las
     // primeras páginas del listado y repara pies de foto/adjuntos).
     const t3 = setInterval(() => {
@@ -2123,7 +2227,7 @@ export default function CRMApp() {
     const alVolver = () => {
       if (!visible()) return;
       const ahora = Date.now();
-      if (ahora - ultimoRegreso < 2000) return;
+      if (ahora - ultimoRegreso < 30_000) return;
       ultimoRegreso = ahora;
       ultimaActividad = ahora;
       reconectarRealtimeSiCerrado();
@@ -2131,8 +2235,6 @@ export default function CRMApp() {
       if (selectedConvRef.current) void refrescarMensajesDelta(selectedConvRef.current);
       ticBandeja();
       ticChatAbierto();
-      void sincronizarConChatwoot({ silencioso: true });
-      void sincronizarConEvolution({ silencioso: true });
     };
     document.addEventListener("visibilitychange", alVolver);
     document.addEventListener("resume", alVolver);
@@ -3810,20 +3912,28 @@ export default function CRMApp() {
       }
     }
     setMensajes(msgsCacheados || []);
-    fetchMensajes(conv);
+    if (msgsCacheados && msgsCacheados.length >= 10) {
+      void refrescarMensajesDelta(conv, msgsCacheados);
+    } else {
+      fetchMensajes(conv);
+    }
     fetchPagos(conv.cliente_id);
     fetchTareasCliente(conv.cliente_id);
-    // Los adjuntos recientes de este chat se copian a Storage ya mismo: son los
-    // que el operador está a punto de reproducir.
-    void optimizarAdjuntos({
-      conversacionIds: conv.all_conv_ids && conv.all_conv_ids.length ? conv.all_conv_ids : [conv.id],
-      limite: 4,
-    });
+    // Sólo migrar adjuntos en segundo plano si hay base64 incrustado o S3/R2 externo
+    if (
+      Boolean(process.env.NEXT_PUBLIC_MEDIA_PUBLIC_URL) ||
+      msgsCacheados?.some((m: any) => String(m?.url_archivo || "").startsWith("data:"))
+    ) {
+      void optimizarAdjuntos({
+        conversacionIds: conv.all_conv_ids && conv.all_conv_ids.length ? conv.all_conv_ids : [conv.id],
+        limite: 4,
+      });
+    }
     // Traer el historial fresco directo de Chatwoot y de Evolution para ESTE chat
     {
       const idsConv = idsChatwootDeConv(conv);
       if (idsConv) {
-        void sincronizarConChatwoot({ conversacionId: idsConv, silencioso: true });
+        void sincronizarConChatwoot({ conversacionId: idsConv, silencioso: true, rapido: true });
       }
       const tel = getTelefonoE164(conv?.clientes, conv);
       const rawNumConv = String(conv?.numero_whatsapp || "").trim();
@@ -3838,6 +3948,7 @@ export default function CRMApp() {
           telefono: tel && !tel.startsWith("revisar") ? tel : undefined,
           jid: jidLid,
           silencioso: true,
+          rapido: true,
         });
       }
     }
@@ -3847,14 +3958,14 @@ export default function CRMApp() {
     const convId = typeof conv === "string" ? conv : conv?.id;
     const ids = (typeof conv === "object" && conv?.all_conv_ids) ? conv.all_conv_ids : [convId];
     const cacheKey = claveCacheConv(conv);
-    // Pedir los 1000 mensajes MÁS RECIENTES (desc + reverse) para no quedar
-    // cortados en el tope de 1000 filas de Supabase en chats largos.
+    // Pedir los 400 mensajes MÁS RECIENTES (desc + reverse) para equilibrar
+    // historial completo y bajo consumo de Egress en Supabase.
     const { data, error } = await supabase
       .from("mensajes")
       .select("id, conversacion_id, tipo, tipo_contenido, contenido, url_archivo, creado_en, chatwoot_message_id, whatsapp_message_id")
       .in("conversacion_id", ids)
       .order("creado_en", { ascending: false })
-      .limit(1000);
+      .limit(400);
     if (error || !data) return;
     const cronologicos = [...data].reverse();
     const idsSet = new Set(ids.map(String));
@@ -5883,7 +5994,7 @@ export default function CRMApp() {
                               if (isStickerMsg && msg.url_archivo) {
                                 return (
                                   <img
-                                    src={msg.url_archivo}
+                                    src={urlMediaConCache(msg.url_archivo)}
                                     alt="Sticker"
                                     className="w-32 h-32 md:w-36 md:h-36 object-contain select-none drop-shadow"
                                     loading="lazy"

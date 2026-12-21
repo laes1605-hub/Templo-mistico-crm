@@ -444,7 +444,7 @@ let cacheMapaConversaciones: { expira: number; mapa: Map<string, ConvExistente> 
 
 /**
  * Mapa de conversaciones conocidas por id de Chatwoot.
- * En modo rápido limita a las más recientes y cachea en memoria 10s
+ * En modo rápido limita a las más recientes y cachea en memoria 45s
  * para que múltiples pestañas del dashboard no multipliquen el Egress.
  */
 async function mapaDeConversaciones(rapido = false): Promise<Map<string, ConvExistente>> {
@@ -463,7 +463,7 @@ async function mapaDeConversaciones(rapido = false): Promise<Map<string, ConvExi
       for (const id of idsChatwootDe(row)) mapa.set(id, row);
     }
   }
-  cacheMapaConversaciones = { expira: ahora + 10_000, mapa };
+  cacheMapaConversaciones = { expira: ahora + 45_000, mapa };
   return mapa;
 }
 

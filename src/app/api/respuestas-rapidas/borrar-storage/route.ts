@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { supabaseAdmin } from "../../../../lib/supabase-admin";
-import { borrarObjetoDelBucket } from "../../../../lib/media-format";
+import { borrarMediaDeStorage } from "../../../../lib/media-storage";
 
 export const dynamic = "force-dynamic";
 
@@ -20,7 +20,7 @@ export async function POST(req: Request) {
     if (e1 || e2) return NextResponse.json({ ok: false, reason: "no verificado" });
     if ((otras ?? 0) > 0 || (msgs ?? 0) > 0) return NextResponse.json({ ok: false, reason: "en uso" });
 
-    await borrarObjetoDelBucket(supabaseAdmin as any, url);
+    await borrarMediaDeStorage(url);
     return NextResponse.json({ ok: true });
   } catch (e: any) {
     return NextResponse.json({ error: e?.message || "Error" }, { status: 500 });

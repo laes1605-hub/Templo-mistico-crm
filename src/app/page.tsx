@@ -607,8 +607,10 @@ export default function CRMApp() {
       }, 1500);
     };
 
-    const convSub = supabase
-      .channel("r-conv")
+    // Un solo canal permanente para cambios de tablas de soporte (antes eran 7
+    // canales separados, multiplicando joins/heartbeats y Log Ingestion).
+    const tablasSub = supabase
+      .channel("crm-tablas")
       .on("postgres_changes", { event: "*", schema: "public", table: "conversaciones" }, (payload: any) => {
         if (payload?.eventType === "UPDATE" && payload?.new?.id) {
           const nueva = payload.new;
@@ -654,10 +656,6 @@ export default function CRMApp() {
         }
         refrescarLista();
       })
-      .subscribe();
-
-    const cliSub = supabase
-      .channel("r-cli")
       .on("postgres_changes", { event: "*", schema: "public", table: "clientes" }, (payload: any) => {
         if (payload?.eventType === "UPDATE" && payload?.new?.id) {
           const cli = payload.new;
@@ -678,22 +676,21 @@ export default function CRMApp() {
         refrescarLista();
         refrescarClientes();
       })
+      .on("postgres_changes", { event: "*", schema: "public", table: "pagos" }, refrescarPagos)
+      .on("postgres_changes", { event: "*", schema: "public", table: "tareas" }, fetchTodasTareas)
+      .on("postgres_changes", { event: "*", schema: "public", table: "pipeline_etapas" }, () => {
+        fetchPipelineEtapas();
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "respuestas_rapidas" }, () => {
+        void actualizarRespuestasRapidas().then(setRespuestasRapidas);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "config_general" }, (payload) => {
+        const fila = payload.new as any;
+        if (fila?.clave === "evolution_personal_estado" && fila?.valor) {
+          setEstadoEvolutionPersonal(String(fila.valor).trim().toLowerCase());
+        }
+      })
       .subscribe();
-
-    const pagSub = supabase.channel("r-pag").on("postgres_changes", { event: "*", schema: "public", table: "pagos" }, refrescarPagos).subscribe();
-    const tarSub = supabase.channel("r-tar").on("postgres_changes", { event: "*", schema: "public", table: "tareas" }, fetchTodasTareas).subscribe();
-    const pipeSub = supabase.channel("r-pipe").on("postgres_changes", { event: "*", schema: "public", table: "pipeline_etapas" }, () => {
-      fetchPipelineEtapas();
-    }).subscribe();
-    const rrSub = supabase.channel("r-rr").on("postgres_changes", { event: "*", schema: "public", table: "respuestas_rapidas" }, () => {
-      void actualizarRespuestasRapidas().then(setRespuestasRapidas);
-    }).subscribe();
-    const cfgSub = supabase.channel("r-cfg").on("postgres_changes", { event: "*", schema: "public", table: "config_general" }, (payload) => {
-      const fila = payload.new as any;
-      if (fila?.clave === "evolution_personal_estado" && fila?.valor) {
-        setEstadoEvolutionPersonal(String(fila.valor).trim().toLowerCase());
-      }
-    }).subscribe();
 
     return () => {
       if (refrescoTimer) clearTimeout(refrescoTimer);
@@ -701,13 +698,7 @@ export default function CRMApp() {
       if (pagosTimer) clearTimeout(pagosTimer);
       if (ingestaTimer) clearTimeout(ingestaTimer);
       clearTimeout(unificarTimer);
-      supabase.removeChannel(convSub);
-      supabase.removeChannel(cliSub);
-      supabase.removeChannel(pagSub);
-      supabase.removeChannel(tarSub);
-      supabase.removeChannel(pipeSub);
-      supabase.removeChannel(rrSub);
-      supabase.removeChannel(cfgSub);
+      supabase.removeChannel(tablasSub);
     };
   }, []);
 
@@ -919,27 +910,62 @@ export default function CRMApp() {
   }, []);
 
   useEffect(() => {
-    const notifSub = supabase.channel("r-msg-notif")
+    // Canal único y permanente para `mensajes` (antes había dos canales sin
+    // filtro y uno se destruía/recreaba en cada cambio de chat, duplicando
+    // broadcasts y disparando el Log Ingestion de Realtime).
+    const msgSub = supabase
+      .channel("r-mensajes")
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "mensajes" }, (payload) => {
         const msg = payload.new as any;
-        if (!msg || msg.tipo === "enviado") return; // solo mensajes entrantes
-        const conv = conversacionesRef.current.find((c) => c.id === msg.conversacion_id || (c.all_conv_ids && c.all_conv_ids.includes(msg.conversacion_id)));
+        if (!msg) return;
+
+        const convAbierta = selectedConvRef.current;
+        const idsAbierta = convAbierta
+          ? convAbierta.all_conv_ids && convAbierta.all_conv_ids.length
+            ? convAbierta.all_conv_ids
+            : [convAbierta.id]
+          : [];
+        const perteneceAlAbierto = Boolean(convAbierta && idsAbierta.includes(msg.conversacion_id));
+
+        // Si el mensaje (entrante o saliente, p. ej. de Luna) pertenece al chat
+        // que está seleccionado ahora mismo, pintarlo al vuelo con deduplicación.
+        if (perteneceAlAbierto) {
+          setMensajes((prev) => {
+            if (prev.some((m) => m.id === msg.id)) return prev;
+            if (msg.whatsapp_message_id && prev.some((m: any) => m.whatsapp_message_id === msg.whatsapp_message_id)) return prev;
+            const tNuevo = new Date(msg.creado_en).getTime();
+            const dup = prev.some((m: any) => {
+              if (m.whatsapp_message_id && msg.whatsapp_message_id && m.whatsapp_message_id !== msg.whatsapp_message_id) return false;
+              const t = new Date(m.creado_en).getTime();
+              const near = Math.abs(tNuevo - t) < 20000;
+              const sameTipo = (m.tipo || "") === (msg.tipo || "");
+              const sameKind = (m.tipo_contenido || "texto") === (msg.tipo_contenido || "texto");
+              const c1 = (m.contenido || "").trim();
+              const c2 = (msg.contenido || "").trim();
+              const sameContent = c1 === c2 || (sameKind && (c1 === `[${m.tipo_contenido}]` || c2 === `[${msg.tipo_contenido}]`));
+              return near && sameTipo && sameKind && sameContent;
+            });
+            if (dup) return prev;
+            return [...prev, msg];
+          });
+        }
+
+        if (msg.tipo === "enviado") return; // notificaciones/no_leidos sólo para mensajes entrantes
+
+        const conv = conversacionesRef.current.find(
+          (c) => c.id === msg.conversacion_id || (c.all_conv_ids && c.all_conv_ids.includes(msg.conversacion_id))
+        );
         // Spam: ni recordatorios ni notificaciones
         if (conv?.clientes?.es_spam) return;
         // Si el chat está abierto en la pestaña de Chats y la app visible, se marca como leído al vuelo
         const abierta = typeof document !== "undefined" && document.visibilityState === "visible";
-        const convAbierta = selectedConvRef.current;
-        const estaEnChat =
-          tabRef.current === "chats" &&
-          Boolean(
-            convAbierta &&
-              (convAbierta.id === msg.conversacion_id ||
-                (convAbierta.all_conv_ids && convAbierta.all_conv_ids.includes(msg.conversacion_id)))
-          );
+        const estaEnChat = tabRef.current === "chats" && perteneceAlAbierto;
 
         // Actualizar la bandeja al instante (sin esperar el refetch de r-conv)
         setConversaciones((prev) => {
-          const idx = prev.findIndex((c: any) => c.id === msg.conversacion_id || (c.all_conv_ids && c.all_conv_ids.includes(msg.conversacion_id)));
+          const idx = prev.findIndex(
+            (c: any) => c.id === msg.conversacion_id || (c.all_conv_ids && c.all_conv_ids.includes(msg.conversacion_id))
+          );
           if (idx < 0) return prev;
           const actual = prev[idx];
           const actualizado = {
@@ -953,16 +979,11 @@ export default function CRMApp() {
         });
 
         if (abierta && estaEnChat) {
-          setMensajes((prev) => {
-            if (prev.some((m) => m.id === msg.id)) return prev;
-            if (msg.whatsapp_message_id && prev.some((m: any) => m.whatsapp_message_id === msg.whatsapp_message_id)) return prev;
-            return [...prev, msg];
-          });
           marcarLeido(msg.conversacion_id);
           return;
         }
-        // Si no, se suma al contador de no leídos (solo lo limpia el operador al revisar)
-        sincronizarNoLeidos();
+        // El trigger SQL + el incremento optimista arriba ya mantienen `no_leidos` al día;
+        // evitar `sincronizarNoLeidos()` aquí ahorra 1 RPC + 1 refetch completo por mensaje.
         // Título de la notificación: solo nombre MANUAL o el número con + (nunca el nombre cargado)
         const nombre = (() => {
           const manual = getNombreManual(conv?.clientes);
@@ -1006,8 +1027,38 @@ export default function CRMApp() {
           void optimizarAdjuntos({ ids: [String(msg.id)], limite: 1 });
         }
       })
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "mensajes" }, (payload) => {
+        const fila = payload.new as any;
+        const convAbierta = selectedConvRef.current;
+        if (!fila || !convAbierta) return;
+        const idsAbierta =
+          convAbierta.all_conv_ids && convAbierta.all_conv_ids.length
+            ? convAbierta.all_conv_ids
+            : [convAbierta.id];
+        if (!idsAbierta.includes(fila.conversacion_id)) return;
+        setMensajes((prev) => {
+          const indice = prev.findIndex((m: any) => m.id === fila.id);
+          if (indice < 0) return prev;
+          const previo = prev[indice];
+          if (
+            previo.url_archivo === fila.url_archivo &&
+            previo.contenido === fila.contenido &&
+            previo.tipo_contenido === fila.tipo_contenido
+          ) {
+            return prev;
+          }
+          const copia = prev.slice();
+          copia[indice] = {
+            ...previo,
+            url_archivo: fila.url_archivo,
+            contenido: fila.contenido,
+            tipo_contenido: fila.tipo_contenido,
+          };
+          return copia;
+        });
+      })
       .subscribe();
-    return () => { supabase.removeChannel(notifSub); };
+    return () => { supabase.removeChannel(msgSub); };
   }, []);
 
   // Recordatorios de tareas pendientes (APK Android)
@@ -2159,19 +2210,26 @@ export default function CRMApp() {
       }
     };
 
+    let ticsBandejaSync = 0;
     const ticBandeja = () => {
       if (!visible() || !enLinea()) return;
       // Si el usuario no ha interactuado en más de 2 minutos, reducimos la frecuencia
       const inactivo = Date.now() - ultimaActividad > 120_000;
       if (inactivo && Math.random() > 0.2) return;
       reconectarRealtimeSiCerrado();
-      void sincronizarConChatwoot({ silencioso: true, rapido: true });
-      void sincronizarConEvolution({ silencioso: true, rapido: true });
+      const rtVivo = realtimeConectado();
+      ticsBandejaSync += 1;
+      // Con Realtime + webhooks activos, el sondeo de respaldo de la bandeja corre
+      // cada 60 s (1 de cada 2 tics de 30 s); si Realtime cayó, cada 30 s.
+      if (!rtVivo || ticsBandejaSync % 2 === 0) {
+        void sincronizarConChatwoot({ silencioso: true, rapido: true });
+        void sincronizarConEvolution({ silencioso: true, rapido: true });
+      }
       // Red de seguridad anti-realtime-muerto: si Realtime está vivo, sólo
-      // refresca toda la bandeja cada ~5 min (15 tics de 20 s). Si Realtime no
-      // está conectado, refresca cada ~60 s (3 tics).
+      // refresca toda la bandeja cada ~10 min (20 tics de 30 s). Si Realtime no
+      // está conectado, refresca cada ~60 s (2 tics).
       ticsDesdeRefresco += 1;
-      const topeTics = realtimeConectado() ? 15 : 3;
+      const topeTics = rtVivo ? 20 : 2;
       if (ticsDesdeRefresco >= topeTics) {
         ticsDesdeRefresco = 0;
         fetchConversaciones(false);
@@ -2185,7 +2243,7 @@ export default function CRMApp() {
       const inactivo = Date.now() - ultimaActividad > 120_000;
       if (inactivo && Math.random() > 0.2) return;
       // Con Realtime conectado y webhooks activos, el chat abierto sólo se
-      // sondea cada ~20 s como respaldo; si Realtime está caído, cada 10 s.
+      // sondea cada 30 s como respaldo; si Realtime está caído, cada 15 s.
       ticsChat += 1;
       if (realtimeConectado() && ticsChat % 2 === 1) return;
       const idsConv = idsChatwootDeConv(conv);
@@ -2213,8 +2271,8 @@ export default function CRMApp() {
         });
       }
     };
-    const t1 = setInterval(ticBandeja, 20_000);
-    const t2 = setInterval(ticChatAbierto, 10_000);
+    const t1 = setInterval(ticBandeja, 30_000);
+    const t2 = setInterval(ticChatAbierto, 15_000);
     // Respaldo: una pasada completa ocasional (atrapa chats que bajaron de las
     // primeras páginas del listado y repara pies de foto/adjuntos).
     const t3 = setInterval(() => {
@@ -4006,68 +4064,8 @@ export default function CRMApp() {
     if (data) setTareasCliente(data);
   }
 
-  const selectedConvId = selectedConv?.id || "";
-  const selectedConvIdsKey = (selectedConv?.all_conv_ids || (selectedConv?.id ? [selectedConv.id] : [])).join(",");
-
-  useEffect(() => {
-    if (!selectedConvId) return;
-    const ids = selectedConvIdsKey ? selectedConvIdsKey.split(",").filter(Boolean) : [selectedConvId];
-    const msgSub = supabase.channel(`r-msg-convs`)
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "mensajes" },
-        (payload) => {
-          const nuevo = payload.new as any;
-          if (!nuevo || !ids.includes(nuevo.conversacion_id)) return;
-          setMensajes((prev) => {
-            if (prev.some((m) => m.id === nuevo.id)) return prev;
-            if (nuevo.whatsapp_message_id && prev.some((m: any) => m.whatsapp_message_id === nuevo.whatsapp_message_id)) return prev;
-            const tNuevo = new Date(nuevo.creado_en).getTime();
-            const dup = prev.some((m: any) => {
-              if (m.whatsapp_message_id && nuevo.whatsapp_message_id && m.whatsapp_message_id !== nuevo.whatsapp_message_id) return false;
-              const t = new Date(m.creado_en).getTime();
-              const near = Math.abs(tNuevo - t) < 20000;
-              const sameTipo = (m.tipo || "") === (nuevo.tipo || "");
-              const sameKind = (m.tipo_contenido || "texto") === (nuevo.tipo_contenido || "texto");
-              const c1 = (m.contenido || "").trim();
-              const c2 = (nuevo.contenido || "").trim();
-              const sameContent = c1 === c2 || (sameKind && (c1 === `[${m.tipo_contenido}]` || c2 === `[${nuevo.tipo_contenido}]`));
-              return near && sameTipo && sameKind && sameContent;
-            });
-            if (dup) return prev;
-            return [...prev, nuevo];
-          });
-        }
-      )
-      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "mensajes" },
-        (payload) => {
-          const fila = payload.new as any;
-          if (!fila || !ids.includes(fila.conversacion_id)) return;
-          setMensajes((prev) => {
-            const indice = prev.findIndex((m: any) => m.id === fila.id);
-            if (indice < 0) return prev;
-            const previo = prev[indice];
-            // Solo se adopta cuando cambió algo que se ve: la optimización de
-            // adjuntos reescribe `url_archivo` (Chatwoot → CDN de Supabase) y
-            // así la burbuja pasa a la URL rápida sin repintar el chat entero.
-            if (
-              previo.url_archivo === fila.url_archivo &&
-              previo.contenido === fila.contenido &&
-              previo.tipo_contenido === fila.tipo_contenido
-            ) {
-              return prev;
-            }
-            const copia = prev.slice();
-            copia[indice] = {
-              ...previo,
-              url_archivo: fila.url_archivo,
-              contenido: fila.contenido,
-              tipo_contenido: fila.tipo_contenido,
-            };
-            return copia;
-          });
-        }
-      ).subscribe();
-    return () => { supabase.removeChannel(msgSub); };
-  }, [selectedConvId, selectedConvIdsKey]);
+  // Los mensajes en vivo del chat abierto (INSERT y UPDATE) se manejan en el
+  // canal permanente `r-mensajes` para evitar re-suscribir al cambiar de chat.
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });

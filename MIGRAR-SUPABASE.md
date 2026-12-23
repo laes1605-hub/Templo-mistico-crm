@@ -22,9 +22,9 @@
    nohup bash -c 'while true; do R=$(curl -sS -m 55 -X POST "https://templo-mistico-crm.vercel.app/api/admin/migrar-media-storage?incluir_supabase=1&borrar_origen=1" || true); echo "$(date +%H:%M:%S) $R"; echo "$R" | grep -q "\"pendientes_supabase\":0" && break; echo "$R" | grep -q "\"ok\":false" && break; sleep 2; done' > /tmp/migrar-r2.log 2>&1 &
    tail -f /tmp/migrar-r2.log
    ```
-4. Cuando termine en `0`, migra también las respuestas rápidas pendientes (si hay):
+4. Cuando termine en `0`, migra también las respuestas rápidas pendientes (tanto base64 como las que aún apuntaban a Supabase Storage):
    ```bash
-   curl -s -X POST "https://templo-mistico-crm.vercel.app/api/admin/migrar-respuestas-rapidas-storage"
+   curl -s -X POST "https://templo-mistico-crm.vercel.app/api/admin/migrar-respuestas-rapidas-storage?incluir_supabase=1&borrar_origen=1"
    ```
 
 ---

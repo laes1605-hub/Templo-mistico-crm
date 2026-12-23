@@ -80,13 +80,21 @@ function hmacSha256(key: string | Buffer, data: string): Buffer {
   return createHmac("sha256", key).update(data).digest();
 }
 
+function encodeRfc3986Segment(s: string): string {
+  return encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 function encodeRfc3986Path(path: string): string {
-  return path
-    .split("/")
-    .map((seg) =>
-      encodeURIComponent(seg).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
-    )
-    .join("/");
+  return path.split("/").map(encodeRfc3986Segment).join("/");
+}
+
+function decodeXmlEntities(s: string): string {
+  return s
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
 }
 
 export function firmarPeticionS3(params: {
@@ -96,6 +104,7 @@ export function firmarPeticionS3(params: {
   payloadHash: string;
   contentType?: string;
   cacheControl?: string;
+  queryParams?: Record<string, string>;
   fecha?: Date;
 }): { url: string; headers: Record<string, string> } {
   const { method, cfg, objectKey, payloadHash, contentType, cacheControl } = params;
@@ -106,8 +115,17 @@ export function firmarPeticionS3(params: {
   const endpointUrl = new URL(cfg.endpoint);
   const keyLimpia = objectKey.replace(/^\/+/, "");
   const basePath = endpointUrl.pathname.replace(/\/$/, "");
-  const canonicalUri = encodeRfc3986Path(`${basePath}/${cfg.bucket}/${keyLimpia}`);
-  const fullUrl = `${endpointUrl.origin}${canonicalUri}`;
+  const rawPath = keyLimpia ? `${basePath}/${cfg.bucket}/${keyLimpia}` : `${basePath}/${cfg.bucket}`;
+  const canonicalUri = encodeRfc3986Path(rawPath);
+
+  const qp = params.queryParams || {};
+  const canonicalQueryString = Object.keys(qp)
+    .sort()
+    .map((k) => `${encodeRfc3986Segment(k)}=${encodeRfc3986Segment(qp[k])}`)
+    .join("&");
+  const fullUrl = canonicalQueryString
+    ? `${endpointUrl.origin}${canonicalUri}?${canonicalQueryString}`
+    : `${endpointUrl.origin}${canonicalUri}`;
 
   const rawHeaders: Record<string, string> = {
     host: endpointUrl.host,
@@ -124,7 +142,7 @@ export function firmarPeticionS3(params: {
   const canonicalRequest = [
     method,
     canonicalUri,
-    "", // query string vacía
+    canonicalQueryString,
     canonicalHeaders,
     signedHeaders,
     payloadHash,
@@ -271,5 +289,98 @@ export async function borrarObjetoDeS3(urlPublica: string): Promise<boolean> {
   } catch (e: any) {
     console.error("[s3-storage] Error borrando en S3/R2:", e?.message || e);
     return false;
+  }
+}
+
+/**
+ * Busca objetos en el bucket S3/R2 cuyo ETag (MD5 hex para subidas PUT simples)
+ * coincida con alguno de los hashes solicitados. Útil para recuperar objetos
+ * ya migrados a R2 cuando la URL original en Supabase Storage fue borrada.
+ */
+export async function buscarObjetosPorETagEnS3(
+  hashes: Set<string>,
+  opciones: { maxPaginas?: number } = {}
+): Promise<Map<string, { key: string; url: string }>> {
+  const resultado = new Map<string, { key: string; url: string }>();
+  const cfg = obtenerConfigS3();
+  const buscados = new Set(Array.from(hashes).map((h) => h.trim().toLowerCase()).filter(Boolean));
+  if (!cfg || buscados.size === 0) return resultado;
+
+  const maxPaginas = opciones.maxPaginas ?? 40;
+  let continuationToken = "";
+
+  for (let pagina = 0; pagina < maxPaginas; pagina++) {
+    const queryParams: Record<string, string> = { "list-type": "2", "max-keys": "1000" };
+    if (continuationToken) queryParams["continuation-token"] = continuationToken;
+
+    const { url, headers } = firmarPeticionS3({
+      method: "GET",
+      cfg,
+      objectKey: "",
+      payloadHash: sha256Hex(""),
+      queryParams,
+    });
+
+    const resp = await fetch(url, { method: "GET", headers });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => "");
+      console.error(`[s3-storage] ListObjectsV2 falló (${resp.status}): ${txt.slice(0, 180)}`);
+      break;
+    }
+
+    const xml = await resp.text();
+    const bloques = xml.match(/<Contents>[\s\S]*?<\/Contents>/g) || [];
+    for (const bloque of bloques) {
+      const keyMatch = bloque.match(/<Key>([\s\S]*?)<\/Key>/);
+      const etagMatch = bloque.match(/<ETag>([\s\S]*?)<\/ETag>/);
+      if (!keyMatch || !etagMatch) continue;
+      const key = decodeXmlEntities(keyMatch[1]);
+      const etag = decodeXmlEntities(etagMatch[1]).replace(/["'\s]/g, "").toLowerCase();
+      if (buscados.has(etag)) {
+        const existente = resultado.get(etag);
+        if (!existente || key.startsWith("respuestas-rapidas/")) {
+          const keyLimpia = key.replace(/^\/+/, "");
+          resultado.set(etag, {
+            key: keyLimpia,
+            url: `${cfg.publicUrl}/${encodeRfc3986Path(keyLimpia)}`,
+          });
+        }
+      }
+    }
+
+    if (resultado.size >= buscados.size) break;
+    const truncado = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
+    const tokenMatch = xml.match(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/);
+    if (!truncado || !tokenMatch?.[1]) break;
+    continuationToken = decodeXmlEntities(tokenMatch[1]);
+  }
+
+  return resultado;
+}
+
+/** Descarga un objeto directamente desde el bucket S3/R2 mediante petición firmada. */
+export async function descargarObjetoDeS3PorKey(
+  objectKey: string
+): Promise<{ bytes: Uint8Array; mime: string } | null> {
+  const cfg = obtenerConfigS3();
+  if (!cfg || !objectKey) return null;
+  try {
+    const keyLimpia = objectKey.replace(/^\/+/, "");
+    const { url, headers } = firmarPeticionS3({
+      method: "GET",
+      cfg,
+      objectKey: keyLimpia,
+      payloadHash: sha256Hex(""),
+    });
+    const resp = await fetch(url, { method: "GET", headers });
+    if (!resp.ok) return null;
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    if (!bytes.length) return null;
+    const mime =
+      (resp.headers.get("content-type") || "").split(";")[0].trim().toLowerCase() || "application/octet-stream";
+    return { bytes, mime };
+  } catch (e: any) {
+    console.error("[s3-storage] Error leyendo objeto de S3/R2:", e?.message || e);
+    return null;
   }
 }

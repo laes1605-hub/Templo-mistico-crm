@@ -83,6 +83,23 @@ function filasPendientes(filas: FilaMensaje[], forzarExternos = false): FilaMens
  * para siempre. `mas: true` avisa de que hay más allá de lo escaneado.
  */
 async function contarPendientes(desde: string, tope = 200): Promise<{ pendientes: number; mas: boolean }> {
+  const s3Activo = almacenamientoExternoConfigurado();
+  if (!s3Activo) {
+    // Sin almacenamiento externo sólo se migran data-URIs base64: filtramos en SQL
+    // y NO descargamos `url_archivo` (evita bajar megabytes de base64 solo para contar).
+    const { data, error } = await supabaseAdmin
+      .from("mensajes")
+      .select("id, tipo_contenido")
+      .gte("creado_en", desde)
+      .like("url_archivo", "data:*")
+      .order("creado_en", { ascending: false })
+      .limit(tope);
+    if (error) throw new Error(error.message);
+    const filas = (data || []) as FilaMensaje[];
+    const pendientes = filas.filter((f) => !TIPOS_EXCLUIDOS.has(String(f.tipo_contenido || "").toLowerCase())).length;
+    return { pendientes, mas: filas.length >= tope };
+  }
+
   const { data, error } = await supabaseAdmin
     .from("mensajes")
     .select("id, url_archivo, tipo_contenido")
@@ -100,6 +117,7 @@ async function candidatas(opciones: {
   conversacionIds: string[];
   limite: number;
   dias: number;
+  forzarExternos?: boolean;
 }): Promise<FilaMensaje[]> {
   const columnas = "id, url_archivo, tipo_contenido, creado_en";
 
@@ -115,6 +133,10 @@ async function candidatas(opciones: {
     .not("url_archivo", "is", null)
     .order("creado_en", { ascending: false })
     .limit(escaneo);
+
+  if (!opciones.forzarExternos && !almacenamientoExternoConfigurado()) {
+    consulta = consulta.like("url_archivo", "data:*");
+  }
 
   if (opciones.conversacionIds.length > 0) {
     consulta = consulta.in("conversacion_id", opciones.conversacionIds);
@@ -191,10 +213,10 @@ export async function POST(req: Request) {
   const dias = limitar(body?.dias, 3650, DIAS_POR_DEFECTO);
 
   try {
-    const filas = await candidatas({ ids, conversacionIds, limite, dias });
+    const forzarExternos = body?.forzarSupabase === true;
+    const filas = await candidatas({ ids, conversacionIds, limite, dias, forzarExternos });
     // Solo se copia lo que de verdad lo necesita; si el cliente pidió IDs
     // concretos (mensaje recién llegado) se respeta ese orden.
-    const forzarExternos = body?.forzarSupabase === true;
     const pendientes = filasPendientes(filas, forzarExternos);
     const aMigrar = ids.length > 0 ? pendientes.slice(0, ids.length) : pendientes.slice(0, limite);
 

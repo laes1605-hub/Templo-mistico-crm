@@ -82,6 +82,38 @@ try {
   const borrado = await s3Mod.borrarObjetoDeS3(urlSubida);
   assert.equal(borrado, true);
   assert.equal(llamadasFetch[1].method, "DELETE");
+
+  // 3b) probarConexionS3 ok (PUT + DELETE)
+  const pruebaOk = await s3Mod.probarConexionS3();
+  assert.equal(pruebaOk.ok, true);
+  assert.equal(llamadasFetch[2].method, "PUT");
+  assert.equal(llamadasFetch[3].method, "DELETE");
+} finally {
+  globalThis.fetch = fetchOrig;
+}
+
+// 3c) Auto-limpieza de endpoint si viene con `/<bucket>` al final (caso común en R2)
+process.env.MEDIA_S3_ENDPOINT = "https://123456.r2.cloudflarestorage.com/templo-media";
+const cfgConSufijo = s3Mod.obtenerConfigS3();
+assert.equal(cfgConSufijo?.endpoint, "https://123456.r2.cloudflarestorage.com");
+process.env.MEDIA_S3_ENDPOINT = "https://123456.r2.cloudflarestorage.com";
+
+// 3d) Error en R2: subirBytesAS3ConDetalle devuelve el detalle y probarConexionS3 reporta ok=false
+globalThis.fetch = async () => ({
+  ok: false,
+  status: 403,
+  statusText: "Forbidden",
+  text: async () => "<Code>SignatureDoesNotMatch</Code>",
+});
+try {
+  const resErr = await s3Mod.subirBytesAS3ConDetalle(new Uint8Array([1, 2]), "audio/ogg", "mensajes/x.ogg");
+  assert.equal(resErr.url, null);
+  assert.match(resErr.error || "", /403/);
+  assert.match(resErr.error || "", /SignatureDoesNotMatch/);
+
+  const pruebaErr = await s3Mod.probarConexionS3();
+  assert.equal(pruebaErr.ok, false);
+  assert.match(pruebaErr.error || "", /403/);
 } finally {
   globalThis.fetch = fetchOrig;
 }

@@ -12,7 +12,8 @@ import {
   borrarObjetoDeS3,
   esUrlDeAlmacenamientoExterno,
   obtenerConfigS3,
-  subirBytesAS3,
+  probarConexionS3,
+  subirBytesAS3ConDetalle,
 } from "./s3-storage";
 
 /**
@@ -40,21 +41,40 @@ export {
   rutaEnBucket,
 } from "./media-format";
 
-export { almacenamientoExternoConfigurado, esUrlDeAlmacenamientoExterno } from "./s3-storage";
+export { almacenamientoExternoConfigurado, esUrlDeAlmacenamientoExterno, probarConexionS3 } from "./s3-storage";
+
+export async function subirMediaAStorageConDetalle(
+  bytes: Uint8Array,
+  mime: string,
+  nombreBase = "adjunto",
+  opciones: OpcionesRuta & { soloExterno?: boolean } = {}
+): Promise<{ url: string | null; error?: string }> {
+  const { soloExterno, ...rutaOpts } = opciones;
+  const opts: OpcionesRuta = { ...rutaOpts, nombreBase };
+  if (almacenamientoExternoConfigurado()) {
+    const ruta = rutaDeObjeto(mime, opts);
+    const resS3 = await subirBytesAS3ConDetalle(bytes, mime, ruta);
+    if (resS3.url) return { url: resS3.url };
+    if (soloExterno) {
+      return { url: null, error: resS3.error || "Falló la subida a R2/S3." };
+    }
+  } else if (soloExterno) {
+    return { url: null, error: "Almacenamiento externo S3/R2 no configurado." };
+  }
+  const urlSb = await subirBytesAStorage(supabaseAdmin, bytes, mime, opts);
+  return urlSb
+    ? { url: urlSb }
+    : { url: null, error: "Falló la subida a Supabase Storage." };
+}
 
 export async function subirMediaAStorage(
   bytes: Uint8Array,
   mime: string,
   nombreBase = "adjunto",
-  opciones: OpcionesRuta = {}
+  opciones: OpcionesRuta & { soloExterno?: boolean } = {}
 ): Promise<string | null> {
-  const opts: OpcionesRuta = { ...opciones, nombreBase };
-  if (almacenamientoExternoConfigurado()) {
-    const ruta = rutaDeObjeto(mime, opts);
-    const urlS3 = await subirBytesAS3(bytes, mime, ruta);
-    if (urlS3) return urlS3;
-  }
-  return subirBytesAStorage(supabaseAdmin, bytes, mime, opts);
+  const res = await subirMediaAStorageConDetalle(bytes, mime, nombreBase, opciones);
+  return res.url;
 }
 
 /** Borra un adjunto tanto si vive en S3/R2 externo como en Supabase Storage. */

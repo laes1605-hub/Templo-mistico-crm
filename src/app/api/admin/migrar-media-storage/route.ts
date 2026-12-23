@@ -1,11 +1,13 @@
 import { NextResponse } from "next/server";
-import { supabaseAdmin } from "../../../../lib/supabase-admin";
+import { supabaseAdmin, usingServiceRole } from "../../../../lib/supabase-admin";
 import {
   almacenamientoExternoConfigurado,
   borrarMediaDeStorage,
   descargarAdjuntoDeStorage,
+  esUrlDeAlmacenamientoExterno,
   parsearDataUri,
-  subirMediaAStorage,
+  probarConexionS3,
+  subirMediaAStorageConDetalle,
 } from "../../../../lib/media-storage";
 
 export const dynamic = "force-dynamic";
@@ -20,7 +22,8 @@ export const maxDuration = 60;
  *     Storage para liberar espacio y cortar el Egress a 0).
  *
  * GET  → informa pendientes (`pendientes` base64 y `pendientes_supabase`).
- * POST → migra un lote con presupuesto de tiempo.
+ *        Con `?probar=1`, ejecuta una prueba real PUT+DELETE en R2/S3.
+ * POST → migra por lotes en paralelo con presupuesto seguro (~22 s).
  */
 
 async function contarPendientes(): Promise<{
@@ -46,22 +49,58 @@ async function contarPendientes(): Promise<{
   return { base64: cBase64 ?? 0, supabaseStorage: cSb ?? 0 };
 }
 
-export async function GET() {
-  const conteo = await contarPendientes();
+async function ejecutarConConcurrencia<T>(
+  items: T[],
+  concurrencia: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let idx = 0;
+  const n = Math.max(1, Math.min(concurrencia, items.length));
+  await Promise.all(
+    Array.from({ length: n }, async () => {
+      while (idx < items.length) {
+        const actual = items[idx++];
+        await worker(actual);
+      }
+    })
+  );
+}
+
+export async function GET(req: Request) {
+  const urlReq = new URL(req.url);
+  const probar = urlReq.searchParams.get("probar") === "1";
+
+  const [conteo, pruebaR2] = await Promise.all([
+    contarPendientes(),
+    probar ? probarConexionS3() : Promise.resolve(null),
+  ]);
+
   if (!conteo) {
-    return NextResponse.json({ error: "No se pudo consultar la tabla mensajes." }, { status: 500 });
+    return NextResponse.json(
+      {
+        error: "No se pudo consultar la tabla mensajes.",
+        using_service_role: usingServiceRole,
+        ...(pruebaR2 ? { prueba_r2: pruebaR2 } : {}),
+      },
+      { status: 500 }
+    );
   }
+
   return NextResponse.json({
+    ok: pruebaR2 ? pruebaR2.ok : true,
     pendientes: conteo.base64,
     pendientes_supabase: conteo.supabaseStorage,
     almacenamiento: almacenamientoExternoConfigurado() ? "s3" : "supabase",
+    using_service_role: usingServiceRole,
+    ...(pruebaR2 ? { prueba_r2: pruebaR2 } : {}),
   });
 }
 
 export async function POST(req: Request) {
   const inicio = Date.now();
-  const PRESUPUESTO_MS = 45_000;
-  const LOTE = 5;
+  const PRESUPUESTO_MS = 22_000;
+  const LOTE = 12;
+  const CONCURRENCIA = 6;
 
   let body: any = {};
   try {
@@ -79,6 +118,10 @@ export async function POST(req: Request) {
   let migrados = 0;
   let fallidos = 0;
   const fallidosIds = new Set<string>();
+  const erroresSet = new Set<string>();
+  const registrarError = (msg: string) => {
+    if (msg && erroresSet.size < 5) erroresSet.add(msg.slice(0, 220));
+  };
 
   try {
     // Fase 1: Migrar base64 incrustados
@@ -88,19 +131,20 @@ export async function POST(req: Request) {
         .select("id, url_archivo, tipo_contenido, creado_en")
         .like("url_archivo", "data:%")
         .order("creado_en", { ascending: false })
-        .limit(LOTE + fallidosIds.size);
+        .limit(LOTE + Math.min(fallidosIds.size, 40));
       if (error) throw new Error(error.message);
 
-      const pendientesLote = (filas || []).filter((f: any) => !fallidosIds.has(String(f.id)));
+      const pendientesLote = (filas || []).filter((f: any) => !fallidosIds.has(String(f.id))).slice(0, LOTE);
       if (pendientesLote.length === 0) break;
 
-      for (const fila of pendientesLote.slice(0, LOTE)) {
-        if (Date.now() - inicio >= PRESUPUESTO_MS) break;
+      await ejecutarConConcurrencia(pendientesLote, CONCURRENCIA, async (fila: any) => {
+        if (Date.now() - inicio >= PRESUPUESTO_MS) return;
         const parseado = parsearDataUri(String(fila.url_archivo || ""));
         if (!parseado) {
           fallidos += 1;
           fallidosIds.add(String(fila.id));
-          continue;
+          registrarError("data-URI inválido en la fila");
+          return;
         }
 
         let tipo = String(fila.tipo_contenido || "").toLowerCase();
@@ -117,51 +161,67 @@ export async function POST(req: Request) {
           : tipo === "video" ? "video"
           : "adjunto";
 
-        const url = await subirMediaAStorage(parseado.bytes, parseado.mime, nombreBase);
-        if (!url) {
+        const subida = await subirMediaAStorageConDetalle(parseado.bytes, parseado.mime, nombreBase, {
+          soloExterno: s3Activo,
+        });
+        if (!subida.url) {
           fallidos += 1;
           fallidosIds.add(String(fila.id));
-          continue;
+          registrarError(subida.error || "No se pudo subir el archivo");
+          return;
         }
 
-        const updateData: Record<string, any> = { url_archivo: url };
+        const updateData: Record<string, any> = { url_archivo: subida.url };
         if (tipo && tipo !== fila.tipo_contenido) updateData.tipo_contenido = tipo;
 
-        const { error: errorUpdate } = await supabaseAdmin
+        const { data: actualizadas, error: errorUpdate } = await supabaseAdmin
           .from("mensajes")
           .update(updateData)
-          .eq("id", fila.id);
+          .eq("id", fila.id)
+          .select("id");
 
         if (errorUpdate) {
           fallidos += 1;
           fallidosIds.add(String(fila.id));
-          continue;
+          registrarError(errorUpdate.message);
+          return;
+        }
+        if (!actualizadas || actualizadas.length === 0) {
+          fallidos += 1;
+          fallidosIds.add(String(fila.id));
+          registrarError("UPDATE no modificó filas (revisa RLS / SUPABASE_SERVICE_ROLE_KEY)");
+          return;
         }
         migrados += 1;
-      }
+      });
+
+      if (fallidos > 0 && migrados === 0) break;
     }
 
     // Fase 2 (opcional, cuando hay S3/R2): sacar archivos que ya estaban en Supabase Storage
     while (incluirSupabaseStorage && Date.now() - inicio < PRESUPUESTO_MS) {
+      if (fallidos > 0 && migrados === 0) break;
+
       const { data: filasSb, error: errSb } = await supabaseAdmin
         .from("mensajes")
         .select("id, url_archivo, tipo_contenido, creado_en")
         .like("url_archivo", "%/storage/v1/object/public/%")
         .order("creado_en", { ascending: false })
-        .limit(LOTE + fallidosIds.size);
+        .limit(LOTE + Math.min(fallidosIds.size, 40));
       if (errSb) throw new Error(errSb.message);
 
-      const pendientesSb = (filasSb || []).filter((f: any) => !fallidosIds.has(String(f.id)));
+      const pendientesSb = (filasSb || []).filter((f: any) => !fallidosIds.has(String(f.id))).slice(0, LOTE);
       if (pendientesSb.length === 0) break;
 
-      for (const fila of pendientesSb.slice(0, LOTE)) {
-        if (Date.now() - inicio >= PRESUPUESTO_MS) break;
+      await ejecutarConConcurrencia(pendientesSb, CONCURRENCIA, async (fila: any) => {
+        if (Date.now() - inicio >= PRESUPUESTO_MS) return;
         const urlOrigen = String(fila.url_archivo || "").trim();
         const descargado = await descargarAdjuntoDeStorage(urlOrigen);
         if (!descargado) {
           fallidos += 1;
           fallidosIds.add(String(fila.id));
-          continue;
+          registrarError("No se pudo descargar el objeto de Supabase Storage");
+          return;
         }
         const tipo = String(fila.tipo_contenido || "").toLowerCase();
         const nombreBase =
@@ -169,21 +229,37 @@ export async function POST(req: Request) {
           : tipo === "imagen" ? "imagen"
           : tipo === "video" ? "video"
           : "adjunto";
-        const nuevaUrl = await subirMediaAStorage(descargado.bytes, descargado.mime, nombreBase);
-        if (!nuevaUrl || nuevaUrl === urlOrigen) {
+
+        // NUNCA hacer fallback a Supabase Storage en una migración hacia S3/R2
+        const subida = await subirMediaAStorageConDetalle(descargado.bytes, descargado.mime, nombreBase, {
+          soloExterno: true,
+        });
+        if (!subida.url || !esUrlDeAlmacenamientoExterno(subida.url) || subida.url === urlOrigen) {
           fallidos += 1;
           fallidosIds.add(String(fila.id));
-          continue;
+          registrarError(subida.error || "La subida a R2/S3 falló o no devolvió URL externa");
+          return;
         }
-        const { error: errUpd } = await supabaseAdmin
+
+        const { data: actualizadas, error: errUpd } = await supabaseAdmin
           .from("mensajes")
-          .update({ url_archivo: nuevaUrl })
-          .eq("id", fila.id);
+          .update({ url_archivo: subida.url })
+          .eq("id", fila.id)
+          .select("id");
+
         if (errUpd) {
           fallidos += 1;
           fallidosIds.add(String(fila.id));
-          continue;
+          registrarError(errUpd.message);
+          return;
         }
+        if (!actualizadas || actualizadas.length === 0) {
+          fallidos += 1;
+          fallidosIds.add(String(fila.id));
+          registrarError("UPDATE no modificó filas (revisa RLS / SUPABASE_SERVICE_ROLE_KEY)");
+          return;
+        }
+
         if (borrarOrigen) {
           const { count } = await supabaseAdmin
             .from("mensajes")
@@ -194,31 +270,39 @@ export async function POST(req: Request) {
           }
         }
         migrados += 1;
-      }
+      });
+
+      if (fallidos > 0 && migrados === 0) break;
     }
   } catch (e: any) {
     console.error("[migrar-media] Error migrando:", e?.message || e);
     const conteo = await contarPendientes();
     return NextResponse.json(
       {
+        ok: false,
         error: e?.message || "Error migrando adjuntos.",
+        errores: Array.from(erroresSet),
         migrados,
         fallidos,
         pendientes: conteo ? conteo.base64 : null,
         pendientes_supabase: conteo ? conteo.supabaseStorage : null,
+        using_service_role: usingServiceRole,
       },
       { status: 500 }
     );
   }
 
   const conteo = await contarPendientes();
+  const errores = Array.from(erroresSet);
   return NextResponse.json({
-    ok: true,
+    ok: migrados > 0 || fallidos === 0,
     migrados,
     fallidos,
+    ...(errores.length > 0 ? { errores } : {}),
     pendientes: conteo ? conteo.base64 : null,
     pendientes_supabase: conteo ? conteo.supabaseStorage : null,
     almacenamiento: s3Activo ? "s3" : "supabase",
+    using_service_role: usingServiceRole,
     ms: Date.now() - inicio,
   });
 }

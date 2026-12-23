@@ -35,14 +35,29 @@ function env(...nombres: string[]): string {
 }
 
 export function obtenerConfigS3(): ConfigS3 | null {
-  const endpoint = env("MEDIA_S3_ENDPOINT", "R2_ENDPOINT", "S3_ENDPOINT").replace(/\/$/, "");
+  let endpoint = env("MEDIA_S3_ENDPOINT", "R2_ENDPOINT", "S3_ENDPOINT").replace(/\/+$/, "");
   const accessKeyId = env("MEDIA_S3_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID");
   const secretAccessKey = env("MEDIA_S3_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY");
-  const publicUrl = env("MEDIA_S3_PUBLIC_URL", "R2_PUBLIC_URL", "S3_PUBLIC_URL").replace(/\/$/, "");
+  const publicUrl = env("MEDIA_S3_PUBLIC_URL", "R2_PUBLIC_URL", "S3_PUBLIC_URL").replace(/\/+$/, "");
   if (!endpoint || !accessKeyId || !secretAccessKey || !publicUrl) return null;
 
   const bucket = env("MEDIA_S3_BUCKET", "R2_BUCKET", "S3_BUCKET") || "media-mensajes";
   const region = env("MEDIA_S3_REGION", "R2_REGION", "S3_REGION") || "auto";
+
+  // Error frecuente en Cloudflare R2: copiar la URL S3 del bucket que ya
+  // termina en `/<bucket>` (ej. `https://<id>.r2.cloudflarestorage.com/templo-media`).
+  // Como `firmarPeticionS3` añade `/<bucket>/<key>`, limpiamos ese sufijo aquí.
+  try {
+    const parsed = new URL(endpoint);
+    const sufijo = `/${bucket}`;
+    const pathSinBarra = parsed.pathname.replace(/\/+$/, "");
+    if (pathSinBarra === sufijo) {
+      endpoint = parsed.origin;
+    }
+  } catch {
+    /* si la URL es inválida fallará al hacer fetch y reportará el detalle */
+  }
+
   return { endpoint, bucket, accessKeyId, secretAccessKey, publicUrl, region };
 }
 
@@ -140,14 +155,14 @@ export function firmarPeticionS3(params: {
   return { url: fullUrl, headers };
 }
 
-/** Sube un archivo al almacenamiento S3/R2 externo y devuelve su URL pública. */
-export async function subirBytesAS3(
+/** Sube un archivo al almacenamiento S3/R2 externo y devuelve `{ url, error }`. */
+export async function subirBytesAS3ConDetalle(
   bytes: Uint8Array,
   mime: string,
   ruta: string
-): Promise<string | null> {
+): Promise<{ url: string | null; error?: string }> {
   const cfg = obtenerConfigS3();
-  if (!cfg) return null;
+  if (!cfg) return { url: null, error: "Almacenamiento externo S3/R2 no configurado." };
 
   try {
     const contentType = mime.split(";")[0].trim() || "application/octet-stream";
@@ -170,16 +185,67 @@ export async function subirBytesAS3(
 
     if (!resp.ok) {
       const txt = await resp.text().catch(() => "");
+      const detalle = `R2/S3 PUT respondió ${resp.status}: ${txt.slice(0, 180) || resp.statusText}`;
       console.error(`[s3-storage] PUT ${ruta} falló (${resp.status}): ${txt.slice(0, 180)}`);
-      return null;
+      return { url: null, error: detalle };
     }
 
     const keyLimpia = ruta.replace(/^\/+/, "");
-    return `${cfg.publicUrl}/${encodeRfc3986Path(keyLimpia)}`;
+    return { url: `${cfg.publicUrl}/${encodeRfc3986Path(keyLimpia)}` };
   } catch (e: any) {
-    console.error("[s3-storage] Error subiendo a S3/R2:", e?.message || e);
-    return null;
+    const detalle = e?.message || "Error de red subiendo a S3/R2";
+    console.error("[s3-storage] Error subiendo a S3/R2:", detalle);
+    return { url: null, error: detalle };
   }
+}
+
+/** Sube un archivo al almacenamiento S3/R2 externo y devuelve su URL pública. */
+export async function subirBytesAS3(
+  bytes: Uint8Array,
+  mime: string,
+  ruta: string
+): Promise<string | null> {
+  const res = await subirBytesAS3ConDetalle(bytes, mime, ruta);
+  return res.url;
+}
+
+/** Prueba real de escritura y borrado contra el bucket S3/R2 configurado. */
+export async function probarConexionS3(): Promise<{
+  ok: boolean;
+  error?: string;
+  endpoint?: string;
+  bucket?: string;
+  publicUrl?: string;
+}> {
+  const cfg = obtenerConfigS3();
+  if (!cfg) {
+    return {
+      ok: false,
+      error: "Faltan variables MEDIA_S3_ENDPOINT, MEDIA_S3_ACCESS_KEY_ID, MEDIA_S3_SECRET_ACCESS_KEY o MEDIA_S3_PUBLIC_URL.",
+    };
+  }
+  const pruebaRuta = `_diagnostico/test-${Date.now()}.txt`;
+  const sub = await subirBytesAS3ConDetalle(
+    new TextEncoder().encode("ok-templo-r2"),
+    "text/plain",
+    pruebaRuta
+  );
+  if (!sub.url) {
+    return {
+      ok: false,
+      error: sub.error || "Falló la subida de prueba a R2/S3.",
+      endpoint: cfg.endpoint,
+      bucket: cfg.bucket,
+      publicUrl: cfg.publicUrl,
+    };
+  }
+  await borrarObjetoDeS3(sub.url);
+  return {
+    ok: true,
+    endpoint: cfg.endpoint,
+    bucket: cfg.bucket,
+    publicUrl: cfg.publicUrl,
+  };
 }
 
 /** Elimina un objeto del almacenamiento externo S3/R2 si la URL le pertenece. */

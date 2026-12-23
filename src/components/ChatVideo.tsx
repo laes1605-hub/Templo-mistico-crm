@@ -36,7 +36,7 @@ export default function ChatVideo({
       <video
         src={mediaSrc}
         controls
-        preload="metadata"
+        preload="none"
         playsInline
         className="max-w-full max-h-64 rounded-xl border border-black/20 bg-black/40"
       />

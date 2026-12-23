@@ -52,3 +52,16 @@ curl https://templo-mistico-crm.vercel.app/api/admin/migrar-media-storage
 curl -X POST "https://templo-mistico-crm.vercel.app/api/admin/migrar-media-storage?incluir_supabase=1"
 ```
 Repite el `POST` hasta que `pendientes_supabase` llegue a `0`.
+
+---
+
+## Paso 4 — Reducir el cron 24/7 del VPS (`sync-cron`) y revisar n8n
+El servicio `sync-cron` de `servidor/docker-compose.yml` corría antes cada **30 s** (86.400 peticiones/mes aunque la app estuviera cerrada). Ya se ajustó en el archivo a **cada 5 min** (y pasada normal cada **60 min**). Para aplicarlo en tu VPS de Contabo:
+
+```bash
+cd /ruta/al/repo/servidor   # o donde tengas el docker-compose.yml
+git pull
+docker compose up -d sync-cron
+```
+
+Verifica también en Supabase → **Logs → API Gateway** si hay rutas devolviendo errores `4xx`/`5xx` repetidos, y en **n8n** que no queden workflows duplicados activos consultando Supabase en bucle.

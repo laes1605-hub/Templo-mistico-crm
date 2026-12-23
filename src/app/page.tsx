@@ -546,9 +546,15 @@ export default function CRMApp() {
         }
       }
     } catch {}
-    // Cargar conversaciones directo primero (sin bloquear por el RPC) y unificar en segundo plano
+    // Cargar conversaciones directo primero (sin bloquear por el RPC) y unificar
+    // en segundo plano como máximo 1 vez cada 30 min por dispositivo.
     fetchConversaciones(false);
     const unificarTimer = setTimeout(() => {
+      try {
+        const prev = Number(localStorage.getItem("tm_ultima_unificacion_ts") || 0);
+        if (Date.now() - prev < 30 * 60_000) return;
+        localStorage.setItem("tm_ultima_unificacion_ts", String(Date.now()));
+      } catch {}
       void fetchConversaciones(true);
     }, 4000);
     fetchPipelineEtapas();
@@ -561,8 +567,8 @@ export default function CRMApp() {
     cargarMemoriaAds();
     fetchVideosFanPage();
     void actualizarRespuestasRapidas().then(setRespuestasRapidas);
-    // Recalcular mensajes no leídos (cubre los que llegaron con la app cerrada)
-    sincronizarNoLeidos();
+    // Recalcular mensajes no leídos sin repetir el fetchConversaciones de arranque
+    void sincronizarNoLeidos(false);
     // Sincronizar con Chatwoot al abrir: fuerza actualización de los chats
     // recientes con presupuesto acotado (7 s) para no dar 504 en Vercel;
     // si quedan pendientes, encadena pasadas automáticamente.
@@ -572,8 +578,13 @@ export default function CRMApp() {
     sincronizarConEvolution({ silencioso: true, completa: true, presupuesto: 7 });
 
     // En segundo plano: migrar adjuntos base64 incrustados (o copiar a R2/S3 si
-    // está configurado almacenamiento externo).
+    // está configurado almacenamiento externo), espaciado a 1 vez cada 30 min.
     const ingestaTimer = setTimeout(() => {
+      try {
+        const prev = Number(localStorage.getItem("tm_ultima_ingesta_ts") || 0);
+        if (!process.env.NEXT_PUBLIC_MEDIA_PUBLIC_URL && Date.now() - prev < 30 * 60_000) return;
+        localStorage.setItem("tm_ultima_ingesta_ts", String(Date.now()));
+      } catch {}
       void optimizarAdjuntosEnBucle(2);
     }, 10_000);
 
@@ -604,6 +615,15 @@ export default function CRMApp() {
       pagosTimer = setTimeout(() => {
         pagosTimer = null;
         fetchTodosPagos();
+      }, 1500);
+    };
+
+    let tareasTimer: ReturnType<typeof setTimeout> | null = null;
+    const refrescarTareas = () => {
+      if (tareasTimer) clearTimeout(tareasTimer);
+      tareasTimer = setTimeout(() => {
+        tareasTimer = null;
+        fetchTodasTareas();
       }, 1500);
     };
 
@@ -677,7 +697,7 @@ export default function CRMApp() {
         refrescarClientes();
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "pagos" }, refrescarPagos)
-      .on("postgres_changes", { event: "*", schema: "public", table: "tareas" }, fetchTodasTareas)
+      .on("postgres_changes", { event: "*", schema: "public", table: "tareas" }, refrescarTareas)
       .on("postgres_changes", { event: "*", schema: "public", table: "pipeline_etapas" }, () => {
         fetchPipelineEtapas();
       })
@@ -696,6 +716,7 @@ export default function CRMApp() {
       if (refrescoTimer) clearTimeout(refrescoTimer);
       if (clientesTimer) clearTimeout(clientesTimer);
       if (pagosTimer) clearTimeout(pagosTimer);
+      if (tareasTimer) clearTimeout(tareasTimer);
       if (ingestaTimer) clearTimeout(ingestaTimer);
       clearTimeout(unificarTimer);
       supabase.removeChannel(tablasSub);
@@ -1004,7 +1025,7 @@ export default function CRMApp() {
           preview || "Mensaje nuevo",
           `msg-${msg.conversacion_id}`,
           NOTIFICATION_CHANNELS.MESSAGES,
-          { icon: conv?.clientes?.foto_url || null },
+          { icon: conv?.clientes?.foto_url ? urlMediaConCache(conv.clientes.foto_url) : null },
         );
         // Heads-up dentro de la app (solo web: la APK ya muestra el heads-up
         // nativo). Suena el "pop" corto si los avisos están activados.
@@ -1013,7 +1034,7 @@ export default function CRMApp() {
             id: conv?.id || msg.conversacion_id,
             nombre,
             preview: preview || "Mensaje nuevo",
-            fotoUrl: conv?.clientes?.foto_url || null,
+            fotoUrl: conv?.clientes?.foto_url ? urlMediaConCache(conv.clientes.foto_url) : null,
           });
           if (getNotifPref()) reproducirPopAviso();
         }
@@ -1790,9 +1811,9 @@ export default function CRMApp() {
     } catch {}
   }
 
-  async function sincronizarNoLeidos() {
+  async function sincronizarNoLeidos(refrescar = true) {
     try { await supabase.rpc("sincronizar_no_leidos"); } catch {}
-    fetchConversaciones(false);
+    if (refrescar) fetchConversaciones(false);
   }
 
   // ===================== OPTIMIZACIÓN DE ADJUNTOS (Storage) =====================
@@ -1884,10 +1905,14 @@ export default function CRMApp() {
   const sincronizandoRapidoRef = useRef(false);  // delta de bandeja (5 s)
   const sincronizandoChatRef = useRef(false);    // chat abierto (2.5 s), lock propio
   const ultimoRefrescoAdelantoRef = useRef(0);   // cooldown del refresco por "Chatwoot va adelantado"
+  const ultimoActMaxCwRef = useRef(0);           // evita re-disparar con el mismo actMax
   const sincronizandoEvoRef = useRef(false);
   const sincronizandoEvoRapidoRef = useRef(false);
   const sincronizandoEvoChatRef = useRef(false);
   const ultimoRefrescoEvoAdelantoRef = useRef(0);
+  const ultimoActMaxEvoRef = useRef(0);          // evita re-disparar con el mismo actMax
+  const fetchConvsEnCursoRef = useRef(false);
+  const ultimoFetchConvsRef = useRef(0);
   // Backlog tras días con la app cerrada: si una pasada reporta `pendientes`
   // (no alcanzó a procesar todo por el presupuesto de tiempo de Vercel o el
   // tope del modo rápido), se encadena otra enseguida hasta ponerse al día.
@@ -1990,9 +2015,16 @@ export default function CRMApp() {
         0
       );
       const chatwootAdelanta =
-        actMax > 0 && localMax > 0 && actMax > localMax + 1000 && Date.now() - ultimoRefrescoAdelantoRef.current > 3_000;
+        actMax > 0 &&
+        localMax > 0 &&
+        actMax > ultimoActMaxCwRef.current + 1000 &&
+        actMax > localMax + 5_000 &&
+        Date.now() - ultimoRefrescoAdelantoRef.current > 10_000;
       if (data && (data.mensajes_nuevos > 0 || data.mensajes_actualizados > 0 || data.conversaciones_nuevas > 0 || chatwootAdelanta || !opciones.silencioso)) {
-        if (chatwootAdelanta) ultimoRefrescoAdelantoRef.current = Date.now();
+        if (chatwootAdelanta) {
+          ultimoRefrescoAdelantoRef.current = Date.now();
+          ultimoActMaxCwRef.current = actMax;
+        }
         fetchConversaciones(false);
         const convAbierta = selectedConvRef.current;
         const idsConvAbierta = opciones.conversacionId
@@ -2007,18 +2039,19 @@ export default function CRMApp() {
           await refrescarMensajesDelta(convAbierta);
         }
       }
-      // ¿Quedaron conversaciones con novedades sin procesar?
-      if (Number(data?.pendientes) > 0) {
+      // ¿Quedaron conversaciones con novedades sin procesar? Sólo encadenar
+      // en pasadas completas/arranque (no en sondeos rápidos de respaldo).
+      if (opciones.completa && Number(data?.pendientes) > 0) {
         continuacionesSyncRef.current += 1;
-        if (continuacionesSyncRef.current <= 40 && !continuacionTimerRef.current) {
+        if (continuacionesSyncRef.current <= 10 && !continuacionTimerRef.current) {
           continuacionTimerRef.current = setTimeout(() => {
             continuacionTimerRef.current = null;
             if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
             if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-            void sincronizarConChatwoot({ silencioso: true });
+            void sincronizarConChatwoot({ silencioso: true, rapido: true, max: 15, presupuesto: 7 });
           }, 1500);
         }
-      } else {
+      } else if (!opciones.rapido) {
         continuacionesSyncRef.current = 0;
       }
     } catch (e) {
@@ -2064,9 +2097,16 @@ export default function CRMApp() {
         0
       );
       const evoAdelanta =
-        actMax > 0 && localMax > 0 && actMax > localMax + 1000 && Date.now() - ultimoRefrescoEvoAdelantoRef.current > 3_000;
+        actMax > 0 &&
+        localMax > 0 &&
+        actMax > ultimoActMaxEvoRef.current + 1000 &&
+        actMax > localMax + 5_000 &&
+        Date.now() - ultimoRefrescoEvoAdelantoRef.current > 10_000;
       if (data && (data.mensajes_nuevos > 0 || data.mensajes_actualizados > 0 || evoAdelanta || !opciones.silencioso)) {
-        if (evoAdelanta) ultimoRefrescoEvoAdelantoRef.current = Date.now();
+        if (evoAdelanta) {
+          ultimoRefrescoEvoAdelantoRef.current = Date.now();
+          ultimoActMaxEvoRef.current = actMax;
+        }
         fetchConversaciones(false);
         const convAbierta = selectedConvRef.current;
         if (convAbierta) {
@@ -2273,19 +2313,21 @@ export default function CRMApp() {
     };
     const t1 = setInterval(ticBandeja, 30_000);
     const t2 = setInterval(ticChatAbierto, 15_000);
-    // Respaldo: una pasada completa ocasional (atrapa chats que bajaron de las
-    // primeras páginas del listado y repara pies de foto/adjuntos).
+    // Respaldo: una pasada completa ocasional cada 30 min (atrapa chats que
+    // bajaron de las primeras páginas del listado y repara pies de foto/adjuntos).
     const t3 = setInterval(() => {
-      if (visible() && enLinea()) {
+      const inactivo = Date.now() - ultimaActividad > 10 * 60_000;
+      if (visible() && enLinea() && !inactivo) {
         void sincronizarConChatwoot({ silencioso: true });
         void sincronizarConEvolution({ silencioso: true });
       }
-    }, 600_000);
+    }, 1_800_000);
     let ultimoRegreso = 0;
     const alVolver = () => {
       if (!visible()) return;
       const ahora = Date.now();
-      if (ahora - ultimoRegreso < 30_000) return;
+      const cooldown = realtimeConectado() ? 120_000 : 30_000;
+      if (ahora - ultimoRegreso < cooldown) return;
       ultimoRegreso = ahora;
       ultimaActividad = ahora;
       reconectarRealtimeSiCerrado();
@@ -2317,6 +2359,13 @@ export default function CRMApp() {
   }, []);
 
   async function fetchConversaciones(completa = true) {
+    if (!completa) {
+      if (fetchConvsEnCursoRef.current || Date.now() - ultimoFetchConvsRef.current < 2_500) {
+        return;
+      }
+    }
+    fetchConvsEnCursoRef.current = true;
+    try {
     if (completa) {
       try {
         await supabase.rpc("unificar_conversaciones_whatsapp");
@@ -2325,6 +2374,7 @@ export default function CRMApp() {
       }
     }
     const { data } = await supabase.from("conversaciones").select("*, clientes(*)").order("ultimo_mensaje_en", { ascending: false });
+    ultimoFetchConvsRef.current = Date.now();
     if (data) {
       // Lista llena hasta el tope de Supabase = quedaron chats antiguos sin cargar.
       setBandejaIncompleta(data.length === MAX_FILAS_POR_CONSULTA);
@@ -2434,6 +2484,9 @@ export default function CRMApp() {
       }
     }
     setLoadingChats(false);
+    } finally {
+      fetchConvsEnCursoRef.current = false;
+    }
   }
 
   /**
@@ -5301,7 +5354,7 @@ export default function CRMApp() {
       <>
         <div className="w-12 h-12 rounded-full bg-wa-deep flex items-center justify-center text-wa-mute font-bold overflow-hidden flex-shrink-0">
           {cliente?.foto_url
-            ? <img src={cliente.foto_url} alt="" className="w-full h-full object-cover grayscale" />
+            ? <img src={urlMediaConCache(cliente.foto_url)} alt="" className="w-full h-full object-cover grayscale" />
             : nombre.startsWith("+")
               ? <Phone className="w-5 h-5" />
               : <span>{nombre.charAt(0).toUpperCase()}</span>}
@@ -5688,7 +5741,7 @@ export default function CRMApp() {
                             <div className="relative">
                               <div className={`w-12 h-12 rounded-full bg-wa-deep flex items-center justify-center text-wa-mute font-bold overflow-hidden ${isArchivada ? "opacity-80" : ""}`}>
                                 {cliente?.foto_url
-                                  ? <img src={cliente.foto_url} alt="" className={`w-full h-full object-cover ${isArchivada ? "grayscale" : ""}`} />
+                                  ? <img src={urlMediaConCache(cliente.foto_url)} alt="" className={`w-full h-full object-cover ${isArchivada ? "grayscale" : ""}`} />
                                   : displayName.startsWith("+")
                                     ? <Phone className="w-5 h-5" />
                                     : <span>{displayName.charAt(0).toUpperCase()}</span>}
@@ -5810,7 +5863,7 @@ export default function CRMApp() {
                       <button onClick={() => setSelectedConv(null)} className="md:hidden p-2 -ml-2 text-wa-mute hover:text-wa-ink flex-shrink-0" title="Volver a la bandeja"><ArrowLeft className="w-5 h-5" /></button>
                       <div className="w-10 h-10 rounded-full bg-wa-panel flex items-center justify-center text-wa-mute font-bold overflow-hidden flex-shrink-0 cursor-pointer" onClick={() => setShowMobileDetails(true)}>
                         {clienteActual.foto_url
-                          ? <img src={clienteActual.foto_url} className="w-full h-full object-cover" alt="" />
+                          ? <img src={urlMediaConCache(clienteActual.foto_url)} className="w-full h-full object-cover" alt="" />
                           : getNombreManual(clienteActual)
                             ? <span>{getNombreManual(clienteActual).charAt(0).toUpperCase()}</span>
                             : <Phone className="w-4 h-4" />}
@@ -6205,7 +6258,7 @@ export default function CRMApp() {
                     <div className="text-center">
                       <div className="w-20 h-20 mx-auto rounded-full bg-surface border-2 border-purple-500 flex items-center justify-center text-2xl font-bold text-purple-300 mb-3 overflow-hidden shadow-lg shadow-purple-900/20">
                         {clienteActual.foto_url
-                          ? <img src={clienteActual.foto_url} alt="" className="w-full h-full object-cover" />
+                          ? <img src={urlMediaConCache(clienteActual.foto_url)} alt="" className="w-full h-full object-cover" />
                           : getNombreManual(clienteActual)
                             ? <span>{getNombreManual(clienteActual).charAt(0).toUpperCase()}</span>
                             : <Phone className="w-7 h-7 text-purple-400" />}
@@ -6981,7 +7034,7 @@ export default function CRMApp() {
                         >
                           <div className="flex items-center gap-3 flex-1 min-w-0">
                             <div className={`relative w-11 h-11 rounded-full bg-surface border ${row.vencido ? "border-red-700" : "border-emerald-800/60"} flex items-center justify-center font-bold ${row.vencido ? "text-red-300" : "text-emerald-300"} flex-shrink-0 overflow-hidden`}>
-                              {cliente.foto_url ? <img src={cliente.foto_url} alt="" className="w-full h-full object-cover" /> : nombre.startsWith("+") ? <Phone className="w-4 h-4" /> : <span>{nombre.charAt(0).toUpperCase()}</span>}
+                              {cliente.foto_url ? <img src={urlMediaConCache(cliente.foto_url)} alt="" className="w-full h-full object-cover" /> : nombre.startsWith("+") ? <Phone className="w-4 h-4" /> : <span>{nombre.charAt(0).toUpperCase()}</span>}
                               {noLeidosCliente > 0 && <span className="absolute -top-1 -right-1 bg-red-600 text-white text-[9px] min-w-[18px] h-[18px] px-1 rounded-full flex items-center justify-center font-bold border-2 border-surface">{noLeidosCliente > 99 ? "99+" : noLeidosCliente}</span>}
                             </div>
                             <div className="flex-1 min-w-0">

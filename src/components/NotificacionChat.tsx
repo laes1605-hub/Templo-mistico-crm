@@ -8,6 +8,7 @@
 
 import React, { useEffect, useRef } from "react";
 import { Phone, X } from "lucide-react";
+import { urlMediaConCache } from "../lib/download-media";
 
 export type AvisoChat = {
   id: string;
@@ -50,7 +51,7 @@ export default function NotificacionChat({
       >
         <div className="w-11 h-11 rounded-full bg-wa-active flex items-center justify-center text-wa-mute font-bold overflow-hidden flex-shrink-0">
           {aviso.fotoUrl ? (
-            <img src={aviso.fotoUrl} alt="" className="w-full h-full object-cover" />
+            <img src={urlMediaConCache(aviso.fotoUrl)} alt="" className="w-full h-full object-cover" />
           ) : aviso.nombre.startsWith("+") ? (
             <Phone className="w-5 h-5" />
           ) : (

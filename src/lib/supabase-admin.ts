@@ -26,5 +26,9 @@ export const supabaseAdmin: SupabaseClient = createClient(
   serviceRoleKey || anonKey,
   {
     auth: { persistSession: false, autoRefreshToken: false },
+    global: {
+      // Evita que el Data Cache de Next.js 14 cachee lecturas GET de PostgREST en Route Handlers.
+      fetch: (url, init) => fetch(url, { ...(init || {}), cache: "no-store" }),
+    },
   }
 );

@@ -3,6 +3,7 @@ import { supabaseAdmin } from "../../../lib/supabase-admin";
 import { listarFilasBiblioteca, pistaParaOperador } from "../../../lib/respuestas-rapidas-fila";
 
 export const dynamic = "force-dynamic";
+export const fetchCache = "force-no-store";
 
 export async function GET() {
   try {

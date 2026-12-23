@@ -261,11 +261,17 @@ export async function POST(req: Request) {
         }
 
         if (borrarOrigen) {
-          const { count } = await supabaseAdmin
-            .from("mensajes")
-            .select("id", { count: "exact", head: true })
-            .eq("url_archivo", urlOrigen);
-          if ((count ?? 0) === 0) {
+          const [{ count: countMsg }, { count: countRr }] = await Promise.all([
+            supabaseAdmin
+              .from("mensajes")
+              .select("id", { count: "exact", head: true })
+              .eq("url_archivo", urlOrigen),
+            supabaseAdmin
+              .from("respuestas_rapidas")
+              .select("id", { count: "exact", head: true })
+              .eq("contenido", urlOrigen),
+          ]);
+          if ((countMsg ?? 0) === 0 && (countRr ?? 0) === 0) {
             await borrarMediaDeStorage(urlOrigen);
           }
         }

@@ -10,6 +10,8 @@ import {
 import {
   almacenamientoExternoConfigurado,
   borrarObjetoDeS3,
+  buscarObjetosPorETagEnS3,
+  descargarObjetoDeS3PorKey,
   esUrlDeAlmacenamientoExterno,
   obtenerConfigS3,
   probarConexionS3,
@@ -41,7 +43,13 @@ export {
   rutaEnBucket,
 } from "./media-format";
 
-export { almacenamientoExternoConfigurado, esUrlDeAlmacenamientoExterno, probarConexionS3 } from "./s3-storage";
+export {
+  almacenamientoExternoConfigurado,
+  buscarObjetosPorETagEnS3,
+  descargarObjetoDeS3PorKey,
+  esUrlDeAlmacenamientoExterno,
+  probarConexionS3,
+} from "./s3-storage";
 
 export async function subirMediaAStorageConDetalle(
   bytes: Uint8Array,

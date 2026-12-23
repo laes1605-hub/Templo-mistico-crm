@@ -118,6 +118,79 @@ try {
   globalThis.fetch = fetchOrig;
 }
 
+// 3e) ListObjectsV2 por ETag (recuperación de respuestas rápidas ya migradas a R2) + descargarObjetoDeS3PorKey
+const firmaList = s3Mod.firmarPeticionS3({
+  method: "GET",
+  cfg,
+  objectKey: "",
+  payloadHash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  queryParams: { "list-type": "2", "max-keys": "1000" },
+  fecha: new Date("2026-12-21T10:00:00.000Z"),
+});
+assert.equal(firmaList.url, "https://123456.r2.cloudflarestorage.com/templo-media?list-type=2&max-keys=1000");
+
+let paginaLista = 0;
+globalThis.fetch = async (url) => {
+  const u = String(url);
+  if (u.includes("list-type=2")) {
+    paginaLista += 1;
+    if (paginaLista === 1) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => `<?xml version="1.0" encoding="UTF-8"?>
+          <ListBucketResult>
+            <IsTruncated>true</IsTruncated>
+            <NextContinuationToken>tok-2</NextContinuationToken>
+            <Contents>
+              <Key>mensajes/2026-12/123-nota_de_voz.ogg</Key>
+              <ETag>&quot;d2724a85d98773fc1db093e90c58d97f&quot;</ETag>
+            </Contents>
+          </ListBucketResult>`,
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => `<?xml version="1.0" encoding="UTF-8"?>
+        <ListBucketResult>
+          <IsTruncated>false</IsTruncated>
+          <Contents>
+            <Key>respuestas-rapidas/faf3b01ead5940851b0a20cc2a73f99b.ogg</Key>
+            <ETag>"faf3b01ead5940851b0a20cc2a73f99b"</ETag>
+          </Contents>
+        </ListBucketResult>`,
+    };
+  }
+  return {
+    ok: true,
+    status: 200,
+    headers: new Headers({ "content-type": "audio/ogg" }),
+    arrayBuffer: async () => new Uint8Array([79, 103, 103, 83]).buffer,
+  };
+};
+try {
+  const encontrados = await s3Mod.buscarObjetosPorETagEnS3(
+    new Set(["d2724a85d98773fc1db093e90c58d97f", "faf3b01ead5940851b0a20cc2a73f99b"])
+  );
+  assert.equal(encontrados.size, 2);
+  assert.equal(
+    encontrados.get("d2724a85d98773fc1db093e90c58d97f")?.key,
+    "mensajes/2026-12/123-nota_de_voz.ogg"
+  );
+  assert.equal(
+    encontrados.get("faf3b01ead5940851b0a20cc2a73f99b")?.url,
+    "https://media.templomistico.com/respuestas-rapidas/faf3b01ead5940851b0a20cc2a73f99b.ogg"
+  );
+
+  const descargado = await s3Mod.descargarObjetoDeS3PorKey("mensajes/2026-12/123-nota_de_voz.ogg");
+  assert.ok(descargado);
+  assert.equal(descargado.mime, "audio/ogg");
+  assert.equal(descargado.bytes.length, 4);
+} finally {
+  globalThis.fetch = fetchOrig;
+}
+
 // 4) media-format.ts reconoce URLs externas R2/S3 además de Supabase Storage
 const mfMod = await cargarTs("src/lib/media-format.ts");
 assert.equal(mfMod.esUrlDeStorage("https://media.templomistico.com/mensajes/2026-12/prueba.ogg"), true);

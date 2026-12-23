@@ -2,12 +2,17 @@ import { NextResponse } from "next/server";
 import { createHash } from "node:crypto";
 import { supabaseAdmin } from "../../../../lib/supabase-admin";
 import {
+  BUCKET_MEDIA,
   CARPETA_RESPUESTAS_RAPIDAS,
   almacenamientoExternoConfigurado,
   borrarMediaDeStorage,
+  buscarObjetosPorETagEnS3,
   descargarAdjuntoDeStorage,
+  descargarObjetoDeS3PorKey,
   esUrlDeAlmacenamientoExterno,
+  mimeDesdeUrl,
   parsearDataUri,
+  rutaEnBucket,
   subirMediaAStorageConDetalle,
 } from "../../../../lib/media-storage";
 import { actualizarFilaBiblioteca, esColumnaInexistente } from "../../../../lib/respuestas-rapidas-fila";
@@ -21,13 +26,28 @@ export const maxDuration = 60;
  *  2. Si hay S3/R2 externo configurado y se pasa `?incluir_supabase=1`, mueve
  *     también los objetos que ya estaban en Supabase Storage hacia R2/S3 (y si
  *     se pasa `&borrar_origen=1`, borra el archivo viejo de Supabase Storage
- *     si ningún mensaje lo referencia).
+ *     si ningún mensaje lo referencia). Si el archivo ya había sido migrado a
+ *     R2 y borrado de Supabase Storage por `migrar-media-storage`, lo recupera
+ *     automáticamente en R2 buscando su MD5 (`hash_bytes`) por `ETag`.
  *
  * GET  → informa `pendientes` (base64) y `pendientes_supabase` (URLs de Supabase).
  * POST → migra un lote (con presupuesto seguro de ~22 s).
  */
 
 const TIPOS_BINARIOS = ["audio", "imagen"];
+
+function extraerHashDeUrl(url: string): string | null {
+  const sinQuery = String(url || "").split(/[?#]/)[0];
+  const m = sinQuery.match(/\/([a-f0-9]{32})\.[a-z0-9]{2,5}$/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+function hashDeFila(fila: any, urlOrigen: string): string | null {
+  if (typeof fila?.hash_bytes === "string" && /^[a-f0-9]{32}$/i.test(fila.hash_bytes.trim())) {
+    return fila.hash_bytes.trim().toLowerCase();
+  }
+  return extraerHashDeUrl(urlOrigen);
+}
 
 async function contarPendientes(): Promise<{ base64: number; supabaseStorage: number } | null> {
   const [{ count: cBase64, error: e1 }, { count: cSb, error: e2 }] = await Promise.all([
@@ -71,6 +91,7 @@ export async function POST(req: Request) {
   const inicio = Date.now();
   const PRESUPUESTO_MS = 22_000;
   const LOTE = 5;
+  const LOTE_SUPABASE = 15;
 
   let body: any = {};
   try {
@@ -93,6 +114,8 @@ export async function POST(req: Request) {
   const registrarError = (msg: string) => {
     if (msg && erroresSet.size < 5) erroresSet.add(msg.slice(0, 220));
   };
+
+  let mapaR2PorEtag: Map<string, { key: string; url: string }> | null = null;
 
   try {
     // Fase 1: data-URI base64
@@ -194,44 +217,100 @@ export async function POST(req: Request) {
         .in("tipo", TIPOS_BINARIOS)
         .like("contenido", "%/storage/v1/object/public/%")
         .order("creado_en", { ascending: true })
-        .limit(LOTE + procesadas.size);
+        .limit(LOTE_SUPABASE + procesadas.size);
       if (errSb) throw new Error(errSb.message);
 
       const pendientesSb = (filasSb || []).filter((f: any) => !procesadas.has(String(f.id)));
       if (pendientesSb.length === 0) break;
 
-      for (const fila of pendientesSb.slice(0, LOTE)) {
+      for (const fila of pendientesSb.slice(0, LOTE_SUPABASE)) {
         if (Date.now() - inicio >= PRESUPUESTO_MS) break;
         procesadas.add(String(fila.id));
 
         const urlOrigen = String(fila.contenido || "").trim();
-        const descargado = await descargarAdjuntoDeStorage(urlOrigen);
+        let descargado = await descargarAdjuntoDeStorage(urlOrigen);
+        let vinoDeSupabase = Boolean(descargado);
+
         if (!descargado) {
-          fallidos += 1;
-          registrarError(`No se pudo descargar de Supabase Storage (${fila.titulo || fila.id})`);
-          continue;
+          // Intentar descarga autenticada con service_role en caso de lectura pública bloqueada
+          const rutaSb = rutaEnBucket(urlOrigen, BUCKET_MEDIA);
+          if (rutaSb) {
+            const { data: blobSb } = await supabaseAdmin.storage.from(BUCKET_MEDIA).download(rutaSb);
+            if (blobSb) {
+              const bytes = new Uint8Array(await blobSb.arrayBuffer());
+              if (bytes.length > 0) {
+                const mime = (blobSb.type || "").split(";")[0].trim().toLowerCase() ||
+                  mimeDesdeUrl(urlOrigen, fila.tipo === "audio" ? "audio/ogg" : "image/jpeg");
+                descargado = { bytes, mime };
+                vinoDeSupabase = true;
+              }
+            }
+          }
         }
 
-        const hash =
-          (typeof fila.hash_bytes === "string" && fila.hash_bytes) ||
-          createHash("md5").update(descargado.bytes).digest("hex");
+        let nuevaUrl: string | null = null;
+        let hashFinal: string | null = hashDeFila(fila, urlOrigen);
 
-        const subida = await subirMediaAStorageConDetalle(descargado.bytes, descargado.mime, fila.titulo || "respuesta-rapida", {
-          carpeta: CARPETA_RESPUESTAS_RAPIDAS,
-          hash,
-          soloExterno: true,
-        });
+        if (!descargado && hashFinal) {
+          // Si ya fue migrado a R2 por `migrar-media-storage` (y borrado de Supabase Storage),
+          // recuperamos los bytes desde R2 buscando por su MD5 (ETag).
+          if (!mapaR2PorEtag) {
+            const hashesBatch = new Set<string>();
+            for (const f of pendientesSb) {
+              const h = hashDeFila(f, String(f.contenido || ""));
+              if (h) hashesBatch.add(h);
+            }
+            mapaR2PorEtag = await buscarObjetosPorETagEnS3(hashesBatch);
+          }
 
-        if (!subida.url || !esUrlDeAlmacenamientoExterno(subida.url) || subida.url === urlOrigen) {
-          fallidos += 1;
-          registrarError(subida.error || "Falló la subida a R2/S3");
-          continue;
+          const enR2 = mapaR2PorEtag.get(hashFinal);
+          if (enR2) {
+            if (enR2.key.startsWith(`${CARPETA_RESPUESTAS_RAPIDAS}/`)) {
+              nuevaUrl = enR2.url;
+            } else {
+              const deR2 = await descargarObjetoDeS3PorKey(enR2.key);
+              if (deR2) {
+                const mime =
+                  deR2.mime && deR2.mime !== "application/octet-stream"
+                    ? deR2.mime
+                    : mimeDesdeUrl(urlOrigen, fila.tipo === "audio" ? "audio/ogg" : "image/jpeg");
+                descargado = { bytes: deR2.bytes, mime };
+              }
+            }
+          }
+        }
+
+        if (!nuevaUrl) {
+          if (!descargado) {
+            fallidos += 1;
+            registrarError(`No se pudo descargar de Supabase Storage ni recuperar en R2 (${fila.titulo || fila.id})`);
+            continue;
+          }
+
+          hashFinal = hashFinal || createHash("md5").update(descargado.bytes).digest("hex");
+          const mimeReal =
+            descargado.mime && descargado.mime !== "application/octet-stream"
+              ? descargado.mime
+              : mimeDesdeUrl(urlOrigen, fila.tipo === "audio" ? "audio/ogg" : "image/jpeg");
+
+          const subida = await subirMediaAStorageConDetalle(descargado.bytes, mimeReal, fila.titulo || "respuesta-rapida", {
+            carpeta: CARPETA_RESPUESTAS_RAPIDAS,
+            hash: hashFinal,
+            soloExterno: true,
+          });
+
+          if (!subida.url || !esUrlDeAlmacenamientoExterno(subida.url) || subida.url === urlOrigen) {
+            fallidos += 1;
+            registrarError(subida.error || "Falló la subida a R2/S3");
+            continue;
+          }
+          nuevaUrl = subida.url;
         }
 
         const { error: errorUpdate } = await actualizarFilaBiblioteca(supabaseAdmin, String(fila.id), {
           tipo: String(fila.tipo),
-          contenido: subida.url,
-          hash_bytes: hash,
+          contenido: nuevaUrl,
+          hash_bytes: hashFinal || undefined,
         });
 
         if (errorUpdate && esDuplicadoDeIndice(errorUpdate)) {
@@ -253,7 +332,7 @@ export async function POST(req: Request) {
           migrados += 1;
         }
 
-        if (borrarOrigen) {
+        if (borrarOrigen && vinoDeSupabase) {
           const [{ count: cRr }, { count: cMsg }] = await Promise.all([
             supabaseAdmin
               .from("respuestas_rapidas")

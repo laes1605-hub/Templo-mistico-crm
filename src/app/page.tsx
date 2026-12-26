@@ -10,6 +10,7 @@ import ChatFile from "../components/ChatFile";
 import EmojiStickerPicker, { type SelectedStickerPayload } from "../components/EmojiStickerPicker";
 import CerebroPanel from "../components/CerebroPanel";
 import AjustesPanel from "../components/AjustesPanel";
+import SeguimientoAudiosSection from "../components/SeguimientoAudiosSection";
 import { downloadMany, guessImageFilename, guessFilename, isImageMessage, isAudioMessage, isVideoMessage, isFileMessage, isStickerMessage, saveAudioFiles, urlMediaConCache } from "../lib/download-media";
 import { audioMensajeToArchivo } from "../lib/audio-download";
 import {
@@ -85,7 +86,7 @@ import {
   Sparkles, Play, Pause, RefreshCw, Stethoscope, Image as ImageIcon, ChevronDown, ChevronRight, Download,
   Archive, ArchiveRestore, Search, AlertTriangle, GitBranch, Check, CheckCheck, Zap, Type,
   StickyNote, FileText, Coins, Globe, Percent, Save, Eye, EyeOff, Palette, Power, User, Landmark, UserPlus,
-  PhoneCall, BellRing, Video, Moon, Smile
+  PhoneCall, BellRing, Video, Moon, Smile, Volume2
 } from "lucide-react";
 import PanelCategorias, {
   CAT_TODOS as CATEGORIA_TODOS,
@@ -518,6 +519,7 @@ export default function CRMApp() {
 
   const [showAdmin, setShowAdmin] = useState(false);
   const [showAjustes, setShowAjustes] = useState(false);
+  const [showSeguimientoAudios, setShowSeguimientoAudios] = useState(false);
   const [adminSecret, setAdminSecret] = useState("");
   const [balances, setBalances] = useState<any>(null);
   const [loadingBal, setLoadingBal] = useState(false);
@@ -641,10 +643,15 @@ export default function CRMApp() {
             if (idx < 0) return prev;
             const actual = prev[idx];
             const esMerged = Array.isArray(actual.all_conv_ids) && actual.all_conv_ids.length > 1;
+            const oldNoLeidos = payload?.old?.no_leidos;
+            const seMarcoLeido =
+              nueva.no_leidos === 0 &&
+              ((typeof oldNoLeidos === "number" && oldNoLeidos > 0) ||
+                (Boolean(nueva.ultimo_leido_en) && nueva.ultimo_leido_en !== actual.ultimo_leido_en));
             const noLeidosActualizado =
               !esMerged && actual.id === nueva.id
                 ? nueva.no_leidos
-                : nueva.no_leidos === 0
+                : seMarcoLeido
                   ? 0
                   : Math.max(Number(actual.no_leidos) || 0, Number(nueva.no_leidos) || 0);
             const actualizada = {
@@ -708,6 +715,9 @@ export default function CRMApp() {
         const fila = payload.new as any;
         if (fila?.clave === "evolution_personal_estado" && fila?.valor) {
           setEstadoEvolutionPersonal(String(fila.valor).trim().toLowerCase());
+        }
+        if (fila?.clave === "luna_global_activa" && fila?.valor !== undefined) {
+          setLunaGlobalActiva(String(fila.valor) !== "false");
         }
       })
       .subscribe();
@@ -1179,36 +1189,50 @@ export default function CRMApp() {
     }
   }
 
+  useEffect(() => {
+    const onLunaChanged = (ev: any) => {
+      const activa = ev?.detail?.activa;
+      if (typeof activa === "boolean") {
+        setLunaGlobalActiva(activa);
+        setConversaciones(prev => prev.map(c => ({ ...c, agente_activo: activa })));
+        setSelectedConv((prev: any) => prev ? { ...prev, agente_activo: activa } : null);
+      }
+    };
+    const onSegActualizado = () => {
+      void fetchConversaciones(false);
+    };
+    window.addEventListener("tm-luna-global-changed", onLunaChanged);
+    window.addEventListener("tm-seguimiento-actualizado", onSegActualizado);
+    return () => {
+      window.removeEventListener("tm-luna-global-changed", onLunaChanged);
+      window.removeEventListener("tm-seguimiento-actualizado", onSegActualizado);
+    };
+  }, []);
+
   async function toggleLunaGlobal() {
     const nuevoEstado = !lunaGlobalActiva;
     setTogglingLunaGlobal(true);
     setLunaGlobalActiva(nuevoEstado);
+    setConversaciones(prev => prev.map(c => ({ ...c, agente_activo: nuevoEstado })));
+    if (selectedConv) setSelectedConv({ ...selectedConv, agente_activo: nuevoEstado });
 
-    // 1) Apagar/encender TODAS las conversaciones de un solo golpe
-    //    (usamos .not("id","is",null) porque Supabase exige al menos un filtro en UPDATE)
     try {
-      const { error } = await supabase.from("conversaciones").update({ agente_activo: nuevoEstado }).not("id", "is", null);
-      if (error) {
-        // Fallback por si el operador "is" no funciona: actualizar en bloques
-        const { data: allConvs } = await supabase.from("conversaciones").select("id");
-        if (allConvs && allConvs.length > 0) {
-          const ids = allConvs.map((c: any) => c.id);
-          await supabase.from("conversaciones").update({ agente_activo: nuevoEstado }).in("id", ids);
-        }
-      }
-      // Actualizar estado local
-      setConversaciones(prev => prev.map(c => ({ ...c, agente_activo: nuevoEstado })));
-      if (selectedConv) setSelectedConv({ ...selectedConv, agente_activo: nuevoEstado });
+      const res = await fetch("/api/luna-global", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ activa: nuevoEstado }),
+      });
+      if (!res.ok) throw new Error("API luna-global no disponible");
     } catch (e) {
-      console.error("Error cambiando estado global de Luna:", e);
+      try {
+        await supabase.from("conversaciones").update({ agente_activo: nuevoEstado }).not("id", "is", null);
+        await supabase.from("config_general").upsert([
+          { clave: "luna_global_activa", valor: nuevoEstado ? "true" : "false" }
+        ]);
+      } catch (err2) {
+        console.error("Error cambiando estado global de Luna:", err2);
+      }
     }
-
-    // 2) Guardar el kill switch en config
-    try {
-      await supabase.from("config_general").upsert([
-        { clave: "luna_global_activa", valor: nuevoEstado ? "true" : "false" }
-      ]);
-    } catch {}
     setTogglingLunaGlobal(false);
   }
 
@@ -1269,17 +1293,40 @@ export default function CRMApp() {
   async function toggleEnSeguimientoCliente(clienteId: string) {
     const cli = todosClientes.find(c => c.id === clienteId) || clienteActual;
     const nuevoEstado = !cli?.en_seguimiento;
+    const ahoraISO = new Date().toISOString();
+    const parche: Record<string, any> = {
+      en_seguimiento: nuevoEstado,
+      ...(nuevoEstado ? { seguimiento_desde: ahoraISO } : { seguimiento_desde: null }),
+    };
 
-    setTodosClientes(prev => prev.map(c => c.id === clienteId ? { ...c, en_seguimiento: nuevoEstado } : c));
-    setConversaciones(prev => prev.map(c => c.cliente_id === clienteId ? { ...c, clientes: { ...c.clientes, en_seguimiento: nuevoEstado } } : c));
+    setTodosClientes(prev => prev.map(c => c.id === clienteId ? { ...c, ...parche } : c));
+    setConversaciones(prev => prev.map(c => c.cliente_id === clienteId ? { ...c, clientes: { ...c.clientes, ...parche } } : c));
     if (clienteActual?.id === clienteId) {
-      setClienteActual((prev: any) => prev ? { ...prev, en_seguimiento: nuevoEstado } : null);
+      setClienteActual((prev: any) => prev ? { ...prev, ...parche } : null);
     }
 
     try {
-      await supabase.from("clientes").update({ en_seguimiento: nuevoEstado }).eq("id", clienteId);
+      const { error } = await supabase.from("clientes").update(parche).eq("id", clienteId);
+      if (error && /seguimiento_desde|column/i.test(error.message || "")) {
+        await supabase.from("clientes").update({ en_seguimiento: nuevoEstado }).eq("id", clienteId);
+      }
     } catch (e) {
       console.warn("No se pudo actualizar en_seguimiento:", e);
+    }
+  }
+
+  async function actualizarGeneroCliente(clienteId: string, nuevoGenero: "hombre" | "mujer" | null) {
+    setTodosClientes(prev => prev.map(c => c.id === clienteId ? { ...c, genero: nuevoGenero } : c));
+    setConversaciones(prev => prev.map(c => c.cliente_id === clienteId ? { ...c, clientes: { ...c.clientes, genero: nuevoGenero } } : c));
+    if (clienteActual?.id === clienteId) {
+      setClienteActual((prev: any) => prev ? { ...prev, genero: nuevoGenero } : null);
+    }
+
+    try {
+      const { error } = await supabase.from("clientes").update({ genero: nuevoGenero }).eq("id", clienteId);
+      if (error) console.warn("No se pudo guardar genero:", error.message);
+    } catch (e) {
+      console.warn("No se pudo actualizar genero:", e);
     }
   }
 
@@ -5587,14 +5634,19 @@ export default function CRMApp() {
                 <div className="flex items-center justify-between gap-2">
                   <h1 className="text-xl font-bold text-wa-ink">Chats</h1>
                   <div className="flex items-center gap-1">
-                    {/* Luna global: interruptor compacto. Apagada = aviso rojo debajo. */}
+                    {/* Luna global: botón explícito ON / OFF */}
                     <button
                       onClick={toggleLunaGlobal}
                       disabled={togglingLunaGlobal}
-                      title={lunaGlobalActiva ? "Luna encendida en todos los chats (clic para apagarla globalmente)" : "Luna APAGADA globalmente (clic para encender)"}
-                      className={`p-2 rounded-full transition-colors disabled:opacity-50 ${lunaGlobalActiva ? "text-wa-green hover:bg-wa-hover" : "text-red-400 hover:bg-wa-hover animate-pulse"}`}
+                      title={lunaGlobalActiva ? "Luna encendida (clic para desactivar completamente a Luna del CRM)" : "Luna DESACTIVADA completamente (clic para reactivar)"}
+                      className={`px-2.5 py-1.5 rounded-full text-[11px] font-bold flex items-center gap-1.5 border transition-colors disabled:opacity-50 ${
+                        lunaGlobalActiva
+                          ? "bg-emerald-950/30 border-emerald-700/50 text-emerald-300 hover:bg-red-950/30 hover:border-red-700/50 hover:text-red-300"
+                          : "bg-red-950/50 border-red-700/70 text-red-300 hover:bg-red-900/50 animate-pulse"
+                      }`}
                     >
-                      <Moon className={`w-[18px] h-[18px] ${togglingLunaGlobal ? "animate-spin" : ""}`} />
+                      {lunaGlobalActiva ? <Bot className="w-3.5 h-3.5" /> : <Power className="w-3.5 h-3.5" />}
+                      <span>{togglingLunaGlobal ? "..." : lunaGlobalActiva ? "Luna ON" : "Luna OFF"}</span>
                     </button>
                     {/* 🔄 Sincronizar directo con Chatwoot (repara Supabase aunque n8n esté caído) */}
                     <button
@@ -5641,7 +5693,22 @@ export default function CRMApp() {
                     className="w-full flex items-center gap-2 px-3 py-2 rounded-lg bg-red-950/40 border border-red-800/60 text-red-300 text-[11px] font-semibold hover:bg-red-900/40 transition-colors disabled:opacity-50"
                   >
                     <Power className="w-3.5 h-3.5 flex-shrink-0" />
-                    Luna apagada en todos los chats — toca para encender
+                    Luna desactivada completamente — toca para reactivar
+                  </button>
+                )}
+
+                {/* Acceso directo a los 5 audios de saludo diario en En seguimiento */}
+                {chatCategoria === CATEGORIA_EN_SEGUIMIENTO && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSeguimientoAudios(true)}
+                    className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-cyan-950/35 border border-cyan-700/50 text-cyan-200 text-[11px] font-semibold hover:bg-cyan-900/40 transition-colors"
+                  >
+                    <span className="flex items-center gap-2 min-w-0 truncate">
+                      <Volume2 className="w-3.5 h-3.5 text-cyan-400 flex-shrink-0" />
+                      <span className="truncate">Audios de saludo diario (8:00–8:30 AM)</span>
+                    </span>
+                    <span className="text-[10px] text-cyan-300 flex-shrink-0">Configurar →</span>
                   </button>
                 )}
 
@@ -5759,6 +5826,12 @@ export default function CRMApp() {
                                   <span className={`w-2 h-2 rounded-full flex-shrink-0 ${etapaColor.replace("border-", "bg-")}`} title={etapaCliente.nombre} />
                                 )}
                                 <span className="truncate">{displayName}</span>
+                                {cliente?.genero === "hombre" && (
+                                  <span className="text-[10px] px-1 rounded bg-sky-950/70 text-sky-300 border border-sky-800/50 flex-shrink-0" title="Cliente: Hombre">♂</span>
+                                )}
+                                {cliente?.genero === "mujer" && (
+                                  <span className="text-[10px] px-1 rounded bg-pink-950/70 text-pink-300 border border-pink-800/50 flex-shrink-0" title="Cliente: Mujer">♀</span>
+                                )}
                                 {cliente?.en_seguimiento && (
                                   <span title={estaPendienteSeguimientoHoy(cliente) ? "En seguimiento (pendiente hoy)" : "En seguimiento (revisado)"} className="flex-shrink-0">
                                     <BellRing className={`w-3 h-3 ${estaPendienteSeguimientoHoy(cliente) ? "text-wa-green animate-pulse" : "text-wa-mute"}`} />
@@ -5886,6 +5959,12 @@ export default function CRMApp() {
                               </span>
                               <span className="flex-shrink-0">·</span>
                               <span className="truncate flex-shrink-0">{et?.nombre || "Nuevo Lead"}</span>
+                              {clienteActual?.genero === "hombre" && (
+                                <span className="text-[10px] px-1.5 py-0 rounded bg-sky-950/70 text-sky-300 border border-sky-800/50 flex-shrink-0">♂ Hombre</span>
+                              )}
+                              {clienteActual?.genero === "mujer" && (
+                                <span className="text-[10px] px-1.5 py-0 rounded bg-pink-950/70 text-pink-300 border border-pink-800/50 flex-shrink-0">♀ Mujer</span>
+                              )}
                               <span className="flex-shrink-0" title={`Cuenta responsable: ${esApi ? "WhatsApp API" : "WhatsApp Personal"}`}>{esApi ? "🌐" : "👤"}</span>
                             </span>
                           );
@@ -6403,6 +6482,57 @@ export default function CRMApp() {
                       )}
                     </div>
 
+                    {/* CHECK GÉNERO: HOMBRE / MUJER */}
+                    <div className="bg-background p-4 rounded-xl border border-border space-y-2">
+                      <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wider block">
+                        Género del cliente
+                      </label>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            actualizarGeneroCliente(
+                              clienteActual.id,
+                              clienteActual.genero === "hombre" ? null : "hombre"
+                            )
+                          }
+                          className={`flex items-center justify-center gap-2 py-2 px-3 rounded-lg border text-xs font-semibold transition-all ${
+                            clienteActual?.genero === "hombre"
+                              ? "bg-sky-950/60 border-sky-500 text-sky-200 shadow-sm"
+                              : "bg-surface border-border text-gray-400 hover:text-gray-200 hover:border-sky-800/60"
+                          }`}
+                        >
+                          {clienteActual?.genero === "hombre" ? (
+                            <CheckSquare className="w-4 h-4 text-sky-400" />
+                          ) : (
+                            <Square className="w-4 h-4 text-gray-500" />
+                          )}
+                          <span>♂ Hombre</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            actualizarGeneroCliente(
+                              clienteActual.id,
+                              clienteActual.genero === "mujer" ? null : "mujer"
+                            )
+                          }
+                          className={`flex items-center justify-center gap-2 py-2 px-3 rounded-lg border text-xs font-semibold transition-all ${
+                            clienteActual?.genero === "mujer"
+                              ? "bg-pink-950/60 border-pink-500 text-pink-200 shadow-sm"
+                              : "bg-surface border-border text-gray-400 hover:text-gray-200 hover:border-pink-800/60"
+                          }`}
+                        >
+                          {clienteActual?.genero === "mujer" ? (
+                            <CheckSquare className="w-4 h-4 text-pink-400" />
+                          ) : (
+                            <Square className="w-4 h-4 text-gray-500" />
+                          )}
+                          <span>♀ Mujer</span>
+                        </button>
+                      </div>
+                    </div>
+
                     <div className="bg-background p-4 rounded-xl border border-border space-y-2">
                       <label className="text-[10px] font-bold text-gray-500 uppercase tracking-wider block">Etapa del Pipeline</label>
                       <select
@@ -6811,8 +6941,10 @@ export default function CRMApp() {
                           className="p-3 bg-surface/80 backdrop-blur rounded-xl border border-border/60 hover:border-white/30 cursor-pointer shadow-sm group"
                         >
                           <div className="flex items-center justify-between">
-                            <h3 className={`text-xs font-bold ${col.text_color} truncate ${getDisplayName(c.clientes, c).startsWith("+") ? "font-mono" : ""}`}>
-                              {getDisplayName(c.clientes, c)}
+                            <h3 className={`text-xs font-bold ${col.text_color} truncate flex items-center gap-1 ${getDisplayName(c.clientes, c).startsWith("+") ? "font-mono" : ""}`}>
+                              <span className="truncate">{getDisplayName(c.clientes, c)}</span>
+                              {c.clientes?.genero === "hombre" && <span className="text-[10px] text-sky-300 flex-shrink-0">♂</span>}
+                              {c.clientes?.genero === "mujer" && <span className="text-[10px] text-pink-300 flex-shrink-0">♀</span>}
                             </h3>
                             {c.clientes?.en_seguimiento && (
                               <span title={estaPendienteSeguimientoHoy(c.clientes) ? "En seguimiento (pendiente hoy)" : "En seguimiento (revisado)"}>
@@ -7727,6 +7859,32 @@ export default function CRMApp() {
 
       {/* MODAL AJUSTES: TEMA Y NOTIFICACIONES */}
       {showAjustes && <AjustesPanel onClose={() => setShowAjustes(false)} />}
+
+      {/* MODAL AUDIOS DE SALUDO DIARIO EN SEGUIMIENTO */}
+      {showSeguimientoAudios && (
+        <div
+          className="fixed inset-0 bg-scrim backdrop-blur-sm z-50 flex justify-center overflow-y-auto p-3 sm:p-4 pt-[calc(0.75rem_+_var(--safe-area-inset-top))] pb-[calc(0.75rem_+_var(--safe-area-inset-bottom))]"
+          onClick={() => setShowSeguimientoAudios(false)}
+        >
+          <div
+            className="bg-surface border border-border rounded-2xl w-full max-w-md p-5 shadow-2xl my-auto max-h-[92dvh] overflow-y-auto overscroll-contain space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-gray-100 flex items-center gap-2">
+                <Volume2 className="w-5 h-5 text-cyan-400" /> Saludo diario · En seguimiento
+              </h2>
+              <button
+                onClick={() => setShowSeguimientoAudios(false)}
+                className="p-1.5 text-gray-500 hover:text-gray-200 rounded-lg hover:bg-surfaceHover"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <SeguimientoAudiosSection />
+          </div>
+        </div>
+      )}
 
       {/* MODAL CREAR NUEVA CAMPAÑA EN META ADS - POTENCIADO: FECHA INICIO + NUM ANUNCIOS + WHATSAPP + PREVIEW + SALDO */}
       {showCrearCampModal && (

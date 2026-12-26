@@ -4,6 +4,10 @@
     {
       "path": "/api/chatwoot/sync?completa=1&max=30",
       "schedule": "0 9 * * *"
+    },
+    {
+      "path": "/api/seguimiento/cron",
+      "schedule": "30 13 * * *"
     }
   ]
 }

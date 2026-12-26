@@ -311,16 +311,6 @@ if (pausarChat && conversationId) {
       json: true
     });
     reactivacionCRM = true;
-    // Tambien asegurar global activa
-    try {
-      await this.helpers.httpRequest({
-        method: "PATCH",
-        url: SUPABASE_URL + "/rest/v1/config_general?clave=eq.luna_global_activa",
-        headers: sbHeaders,
-        body: { valor: "true", actualizado_en: new Date().toISOString() },
-        json: true
-      });
-    } catch (e2) {}
   } catch (e) { errorReactivacionCRM = e.message || "error reactivando conversacion"; }
 }
 

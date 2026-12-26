@@ -145,9 +145,9 @@ if (botPuedeContestar) {
     if (Array.isArray(cfgRes) && cfgRes.length > 0 &&
         String(cfgRes[0].valor || "").trim().toLowerCase() === "false") {
       lunaGlobalActiva = false;
-      // No bloqueamos aun: verificaremos si esta en etapa de Luna por NOMBRE
-      // Si esta en Nuevo Lead o Datos, Luna debe estar activa (reactivamos global)
-      console.log("⚠️ Luna global apagada, pero se verificara etapa por NOMBRE antes de bloquear");
+      botPuedeContestar = false;
+      motivo = "luna_apagada_globalmente";
+      console.log("🛑 Luna apagada globalmente desde el CRM (config_general.luna_global_activa = false)");
     }
   } catch (e) {
     lunaGlobalActiva = true;
@@ -250,26 +250,10 @@ if (botPuedeContestar && chatwootConversationId) {
     }
   }
 
-  // 6) Kill switch global: si esta apagada globalmente pero estamos en etapa de Luna por NOMBRE, reactivar
+  // 6) Kill switch global: si esta apagada globalmente desde el CRM, NO reactivar nunca
   if (!lunaGlobalActiva) {
-    if (etapaCanon === "lead_nuevo" || (etapaCanon === "datos" && !listaEnviada)) {
-      console.log("♻️ Luna global apagada pero lead en '" + estadoClienteNombre + "' por NOMBRE (" + etapaCanon + ") → reactivando global y permitiendo respuesta");
-      try {
-        await this.helpers.httpRequest({
-          method: "PATCH",
-          url: `${SUPABASE_URL}/rest/v1/config_general?clave=eq.luna_global_activa`,
-          headers: sbHeadersPatch,
-          body: { valor: "true", actualizado_en: new Date().toISOString() },
-          json: true
-        });
-      } catch (e) {}
-      lunaGlobalActiva = true;
-      botPuedeContestar = true;
-      motivo = "luna_reactivada_por_etapa_nombre_" + etapaCanon;
-    } else {
-      botPuedeContestar = false;
-      motivo = "luna_apagada_globalmente";
-    }
+    botPuedeContestar = false;
+    motivo = "luna_apagada_globalmente";
   }
 
   // 7) Spam

@@ -44,7 +44,9 @@ const SUPABASE_KEY = (
 function sbHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return {
     apikey: SUPABASE_KEY,
-    Authorization: `Bearer ${SUPABASE_KEY}`,
+    // Las nuevas llaves `sb_secret_` / `sb_publishable_` de Supabase no son JWT:
+    // solo deben viajar en `apikey`, nunca como `Authorization: Bearer`.
+    ...(SUPABASE_KEY.startsWith("sb_") ? {} : { Authorization: `Bearer ${SUPABASE_KEY}` }),
     "Content-Type": "application/json",
     ...extra,
   };

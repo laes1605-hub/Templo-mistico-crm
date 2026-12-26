@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { X, Moon, Sun, MonitorSmartphone, Bell, BellOff, Check, Palette, Mic, Save, HardDriveDownload, Clock, Coins, TrendingUp } from "lucide-react";
+import { X, Moon, Sun, MonitorSmartphone, Bell, BellOff, Check, Palette, Mic, Save, HardDriveDownload, Clock, Coins, TrendingUp, Power, Bot, Volume2 } from "lucide-react";
 import { supabase } from "../lib/supabase";
+import SeguimientoAudiosSection from "./SeguimientoAudiosSection";
 import {
   ACCENTS, ThemeAccent, ThemeMode,
   getSavedAccent, getSavedMode, saveTheme,
@@ -44,6 +45,10 @@ export default function AjustesPanel({ onClose }: { onClose: () => void }) {
   // Traspaso automático del WhatsApp API a la etapa Vencidos (WhatsApp Personal).
   const [vencidosAuto, setVencidosAuto] = useState(true);
   const [vencidosMsg, setVencidosMsg] = useState("");
+  // Desactivar completamente a Luna del CRM.
+  const [lunaActiva, setLunaActiva] = useState(true);
+  const [lunaGuardando, setLunaGuardando] = useState(false);
+  const [lunaMsg, setLunaMsg] = useState("");
 
   useEffect(() => {
     setMode(getSavedMode());
@@ -60,6 +65,7 @@ export default function AjustesPanel({ onClose }: { onClose: () => void }) {
             "meta_voice_token",
             "meta_voice_phone_number_id",
             "vencidos_auto",
+            "luna_global_activa",
             "meta_ad_account_id",
             "meta_ads_fondos_manual",
           ]);
@@ -67,6 +73,7 @@ export default function AjustesPanel({ onClose }: { onClose: () => void }) {
           if (row.clave === "meta_voice_token") setMetaToken(String(row.valor || ""));
           if (row.clave === "meta_voice_phone_number_id") setMetaPhoneId(String(row.valor || ""));
           if (row.clave === "vencidos_auto") setVencidosAuto(row.valor !== "false");
+          if (row.clave === "luna_global_activa") setLunaActiva(row.valor !== "false");
           if (row.clave === "meta_ad_account_id") setMetaAdAccountId(String(row.valor || "").replace(/^act_/, ""));
           if (row.clave === "meta_ads_fondos_manual") setMetaAdsFondos(String(row.valor || ""));
         });
@@ -249,6 +256,35 @@ export default function AjustesPanel({ onClose }: { onClose: () => void }) {
     }
   }
 
+  async function toggleLunaCompletamente() {
+    const nueva = !lunaActiva;
+    setLunaGuardando(true);
+    setLunaActiva(nueva);
+    setLunaMsg("");
+    try {
+      const res = await fetch("/api/luna-global", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ activa: nueva }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.ok) {
+        throw new Error(json?.error || "No se pudo cambiar el estado de Luna");
+      }
+      window.dispatchEvent(new CustomEvent("tm-luna-global-changed", { detail: { activa: nueva } }));
+      setLunaMsg(
+        nueva
+          ? "Luna reactivada en todo el CRM."
+          : "Luna desactivada completamente: no responderá ni se reactivará sola en ningún chat."
+      );
+    } catch (e: any) {
+      setLunaActiva(!nueva);
+      setLunaMsg("No se pudo cambiar: " + (e?.message || "error desconocido"));
+    } finally {
+      setLunaGuardando(false);
+    }
+  }
+
   function cambiarModo(m: ThemeMode) {
     setMode(m);
     saveTheme(m, accent);
@@ -294,11 +330,52 @@ export default function AjustesPanel({ onClose }: { onClose: () => void }) {
       >
         <div className="flex items-center justify-between mb-5">
           <h2 className="text-base font-bold text-gray-100 flex items-center gap-2">
-            <Palette className="w-5 h-5 text-purple-400" /> Apariencia y avisos
+            <Palette className="w-5 h-5 text-purple-400" /> Ajustes del CRM
           </h2>
           <button onClick={onClose} className="p-1.5 text-gray-500 hover:text-gray-200 rounded-lg hover:bg-surfaceHover">
             <X className="w-5 h-5" />
           </button>
+        </div>
+
+        {/* CONTROL GLOBAL DE LUNA */}
+        <p className="text-[11px] uppercase tracking-wider text-gray-500 font-bold mb-2">
+          Asistente Luna (global)
+        </p>
+        <button
+          type="button"
+          onClick={toggleLunaCompletamente}
+          disabled={lunaGuardando}
+          className={`w-full flex items-center justify-between px-4 py-3 rounded-xl border transition-all disabled:opacity-50 ${
+            lunaActiva
+              ? "bg-emerald-950/25 border-emerald-700/50 text-emerald-200 hover:bg-red-950/25 hover:border-red-700/50"
+              : "bg-red-950/40 border-red-700/70 text-red-200"
+          }`}
+        >
+          <span className="flex items-center gap-2 text-xs sm:text-sm font-semibold">
+            {lunaActiva ? <Bot className="w-4 h-4 text-emerald-400" /> : <Power className="w-4 h-4 text-red-400" />}
+            {lunaActiva ? "Desactivar completamente a Luna" : "Luna desactivada (tocar para activar)"}
+          </span>
+          <span
+            className={`w-10 rounded-full p-0.5 transition-colors flex-shrink-0 ${lunaActiva ? "bg-emerald-600" : "bg-red-700"}`}
+            style={{ height: 22 }}
+          >
+            <span
+              className={`block w-[18px] h-[18px] rounded-full bg-white shadow transition-transform ${lunaActiva ? "translate-x-[18px]" : ""}`}
+            />
+          </span>
+        </button>
+        {lunaMsg && (
+          <p className={`text-[11px] mt-1.5 ${lunaActiva ? "text-emerald-400" : "text-red-300"}`}>
+            {lunaMsg}
+          </p>
+        )}
+
+        {/* AUDIOS DE SALUDO DIARIO EN SEGUIMIENTO */}
+        <p className="text-[11px] uppercase tracking-wider text-gray-500 font-bold mb-2 mt-5 flex items-center gap-1.5">
+          <Volume2 className="w-3.5 h-3.5 text-cyan-400" /> Seguimiento · Audios de saludo (5 slots)
+        </p>
+        <div className="mb-5">
+          <SeguimientoAudiosSection />
         </div>
 
         {/* MODO CLARO / OSCURO */}

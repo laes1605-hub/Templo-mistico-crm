@@ -216,6 +216,25 @@ const candado = await correr(codeCandado, {
 });
 ok(candado.salida.botPuedeContestar === true && candado.salida.crmEtapaCanon === "lead_nuevo", "validacion por NOMBRE: clave dinamica con nombre 'Nuevo Lead' activa Luna", candado.salida.motivo);
 
+// Caso 4: Kill switch global apagado ("false") → NUNCA debe reactivarse ni contestar en Nuevo Lead / Datos
+const candadoGlobalOff = await correr(codeCandado, {
+  entrada: { body: { conversation: { id: 57, custom_attributes: {}, labels: [] }, sender: { phone_number: "+573001112233" } } },
+  http: async (opts) => {
+    if (opts.url.includes("config_general")) return [{ valor: "false" }];
+    if (opts.url.includes("pipeline_etapas")) return pipeline;
+    if (opts.url.includes("/rest/v1/conversaciones")) return [{ id: "conv-3", cliente_id: "cli-3", agente_activo: false, clientes: { id: "cli-3", estado: "nuevo_lead_templo", es_spam: false } }];
+    if (opts.url.includes("/api/v1/accounts/1/conversations/57")) return { custom_attributes: {}, labels: [] };
+    return [];
+  }
+});
+ok(
+  candadoGlobalOff.salida.botPuedeContestar === false &&
+  candadoGlobalOff.salida.motivo === "luna_apagada_globalmente" &&
+  !candadoGlobalOff.llamadas.some((c) => c.method === "PATCH" && String(c.url || "").includes("luna_global_activa")),
+  "kill switch global apagado bloquea Nuevo Lead sin reactivar Luna",
+  candadoGlobalOff.salida.motivo
+);
+
 // ---------------------------------------------------------------------------
 // 3. Memoria y clasificacion del caso
 // ---------------------------------------------------------------------------

@@ -1,0 +1,53 @@
+{
+  "name": "Seguimiento · Saludo diario en audio (8:00–8:30 AM)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0-35 8 * * *"
+            }
+          ]
+        }
+      },
+      "id": "b1a91f42-83c1-44b1-a96a-900100000001",
+      "name": "Cada minuto 8:00-8:35 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://templo-mistico-crm.vercel.app/api/seguimiento/cron",
+        "options": {
+          "timeout": 55000
+        }
+      },
+      "id": "b1a91f42-83c1-44b1-a96a-900100000002",
+      "name": "Ejecutar saludo diario y depuración 6 días",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [520, 300]
+    }
+  ],
+  "connections": {
+    "Cada minuto 8:00-8:35 AM": {
+      "main": [
+        [
+          {
+            "node": "Ejecutar saludo diario y depuración 6 días",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Bogota"
+  }
+}

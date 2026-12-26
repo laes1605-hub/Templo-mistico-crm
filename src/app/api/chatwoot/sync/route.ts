@@ -1,8 +1,11 @@
 import { NextResponse } from "next/server";
 import { diagnosticoCadena, sincronizarTodo } from "../../../../lib/sync-chatwoot";
+import { ejecutarCicloSeguimiento } from "../../../../lib/seguimiento-saludo";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
+
+let ultimoChequeoSeguimientoMs = 0;
 
 /**
  * Sincronización Chatwoot → Supabase.
@@ -50,6 +53,18 @@ async function manejar(req: Request) {
     maxConversaciones,
     presupuestoMs,
   });
+
+  // Aprovecha el pulso periódico de sync-cron (cada ~5 min) para correr
+  // depuración >6 días y saludo diario 8:00–8:30 AM sin requerir configuración extra.
+  if (!conversacionId && !completa) {
+    const ahoraMs = Date.now();
+    if (ahoraMs - ultimoChequeoSeguimientoMs >= 60_000) {
+      ultimoChequeoSeguimientoMs = ahoraMs;
+      try {
+        await ejecutarCicloSeguimiento({ forzar: false });
+      } catch {}
+    }
+  }
 
   return NextResponse.json(resultado, { status: resultado.ok || resultado.mensajes_nuevos > 0 ? 200 : 500 });
 }

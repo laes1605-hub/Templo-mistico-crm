@@ -100,6 +100,7 @@ services:
     restart: unless-stopped
     environment:
       - CRM_SYNC_URL=${CRM_SYNC_URL:-https://templo-mistico-crm.vercel.app/api/chatwoot/sync}
+      - CRM_SEGUIMIENTO_URL=${CRM_SEGUIMIENTO_URL:-https://templo-mistico-crm.vercel.app/api/seguimiento/cron}
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -107,6 +108,7 @@ services:
         i=0
         while true; do
           curl -sS -m 55 -X POST "$$CRM_SYNC_URL?rapido=1" -o /dev/null || echo "sync-cron: fallo el sondeo (se reintenta en 5 min)"
+          curl -sS -m 55 -X POST "$$CRM_SEGUIMIENTO_URL" -o /dev/null || echo "sync-cron: fallo seguimiento/cron"
           i=$$((i+1))
           if [ $$((i % 12)) -eq 0 ]; then
             curl -sS -m 55 -X POST "$$CRM_SYNC_URL" -o /dev/null || echo "sync-cron: fallo la pasada normal"

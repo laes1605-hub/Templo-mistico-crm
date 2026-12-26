@@ -141,3 +141,44 @@ export function elegirAudioAleatorioPorGenero<
   );
   return elegirAudioAleatorio(delGenero, rng);
 }
+
+/**
+ * Devuelve el timestamp UTC del último corte diario de las 08:00 AM en America/Bogota.
+ * Si todavía no son las 08:00 AM Bogotá, devuelve las 08:00 AM de ayer.
+ */
+export function obtenerCorteSeguimientoBogotaMs(ahora: Date | number = new Date()): number {
+  const ms = typeof ahora === "number" ? ahora : ahora.getTime();
+  const shifted = new Date(ms + BOGOTA_OFFSET_MS);
+  const corteShifted = Date.UTC(
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth(),
+    shifted.getUTCDate(),
+    SEGUIMIENTO_HORA_INICIO,
+    0,
+    0,
+    0
+  );
+  if (ms + BOGOTA_OFFSET_MS < corteShifted) {
+    return corteShifted - 24 * 60 * 60 * 1000 - BOGOTA_OFFSET_MS;
+  }
+  return corteShifted - BOGOTA_OFFSET_MS;
+}
+
+/**
+ * Indica si el cliente está actualmente pendiente dentro de la carpeta "En seguimiento"
+ * (es decir, tiene `en_seguimiento = true` y aún no ha sido revisado/saludado hoy
+ * después del corte de las 08:00 AM Bogotá).
+ */
+export function estaPendienteSeguimientoHoyBogota(
+  cliente: {
+    en_seguimiento?: boolean | null;
+    es_spam?: boolean | null;
+    seguimiento_revisado_en?: string | number | Date | null;
+  } | null | undefined,
+  ahora: Date | number = new Date()
+): boolean {
+  if (!cliente || !cliente.en_seguimiento || cliente.es_spam) return false;
+  const revisadoMs = parseMs(cliente.seguimiento_revisado_en);
+  if (!revisadoMs) return true;
+  return revisadoMs < obtenerCorteSeguimientoBogotaMs(ahora);
+}

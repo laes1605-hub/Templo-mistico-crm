@@ -31,6 +31,7 @@ const {
   elegirAudioAleatorio,
   elegirAudioAleatorioPorGenero,
   normalizarGeneroCliente,
+  estaPendienteSeguimientoHoyBogota,
 } = mod;
 
 let pruebas = 0;
@@ -168,6 +169,31 @@ function probar(nombre, real, esperado) {
     "Si solo hay audios de mujer, cliente hombre devuelve null",
     elegirAudioAleatorioPorGenero(audiosGenero.filter((a) => a.genero === "mujer"), "hombre"),
     null
+  );
+}
+
+// 6. Sale de "En seguimiento" tras el saludo del día y vuelve a las 8:00 AM siguiente
+{
+  // 2026-12-04 08:15 AM Bogotá = 13:15Z
+  const ahora815 = Date.parse("2026-12-04T13:15:00.000Z");
+  const revisadoAyer = "2026-12-03T13:10:00.000Z";
+  const revisadoHoy810 = "2026-12-04T13:10:00.000Z"; // 08:10 AM Bogotá
+  const manana801 = Date.parse("2026-12-05T13:01:00.000Z"); // 08:01 AM Bogotá día siguiente
+
+  probar(
+    "Cliente en seguimiento revisado ayer -> SÍ está pendiente hoy",
+    estaPendienteSeguimientoHoyBogota({ en_seguimiento: true, seguimiento_revisado_en: revisadoAyer }, ahora815),
+    true
+  );
+  probar(
+    "Cliente al que se le envió saludo hoy 08:10 AM -> SALE de En seguimiento por hoy",
+    estaPendienteSeguimientoHoyBogota({ en_seguimiento: true, seguimiento_revisado_en: revisadoHoy810 }, ahora815),
+    false
+  );
+  probar(
+    "Al día siguiente 08:01 AM Bogotá -> VUELVE a aparecer en En seguimiento",
+    estaPendienteSeguimientoHoyBogota({ en_seguimiento: true, seguimiento_revisado_en: revisadoHoy810 }, manana801),
+    true
   );
 }
 

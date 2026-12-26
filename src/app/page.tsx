@@ -1198,8 +1198,15 @@ export default function CRMApp() {
         setSelectedConv((prev: any) => prev ? { ...prev, agente_activo: activa } : null);
       }
     };
+    const onSegActualizado = () => {
+      void fetchConversaciones(false);
+    };
     window.addEventListener("tm-luna-global-changed", onLunaChanged);
-    return () => window.removeEventListener("tm-luna-global-changed", onLunaChanged);
+    window.addEventListener("tm-seguimiento-actualizado", onSegActualizado);
+    return () => {
+      window.removeEventListener("tm-luna-global-changed", onLunaChanged);
+      window.removeEventListener("tm-seguimiento-actualizado", onSegActualizado);
+    };
   }, []);
 
   async function toggleLunaGlobal() {

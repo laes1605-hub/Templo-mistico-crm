@@ -253,6 +253,7 @@ export default function SeguimientoAudiosSection() {
       } else {
         const extras: string[] = [];
         if (json.omitidos_ya_enviados_hoy) extras.push(`${json.omitidos_ya_enviados_hoy} ya enviados hoy`);
+        if (json.omitidos_ya_revisados_hoy) extras.push(`${json.omitidos_ya_revisados_hoy} ya revisados hoy`);
         if (json.omitidos_sin_genero) extras.push(`${json.omitidos_sin_genero} sin género marcado`);
         if (json.omitidos_sin_audio_genero) extras.push(`${json.omitidos_sin_audio_genero} sin audios para su género`);
         if (json.fallidos) extras.push(`${json.fallidos} fallidos`);
@@ -260,6 +261,9 @@ export default function SeguimientoAudiosSection() {
           ok: true,
           text: `Listo: ${json.enviados} saludo(s) enviado(s), ${json.eliminados_sin_respuesta} eliminados (>6 días)${extras.length ? ` · ${extras.join(", ")}` : ""}.`,
         });
+      }
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("tm-seguimiento-actualizado"));
       }
       await cargar();
     } catch (e: any) {
@@ -463,10 +467,11 @@ export default function SeguimientoAudiosSection() {
           <p className="text-[10px] text-gray-500 leading-relaxed">
             Sube hasta <strong>5 audios para Hombre</strong> y <strong>5 audios para Mujer</strong>.
             Cada día entre las <strong>8:00 AM y 8:30 AM</strong> (ej. 8:03, 8:15, 8:10…) el CRM
-            reconoce el género marcado en cada cliente en seguimiento (<code>♂ Hombre</code> /{" "}
-            <code>♀ Mujer</code>) y selecciona 1 audio al azar de su género para enviarlo como
-            saludo del día, <strong>sin retirarlo de Chats por leer</strong>. Si dura más de{" "}
-            <strong>6 días sin responder</strong>, se quita automáticamente de seguimiento.
+            envía 1 audio al azar según su género únicamente a los clientes en{" "}
+            <strong>En seguimiento</strong> y los saca de esa lista por hoy,{" "}
+            <strong>sin retirarlos de Chats por leer</strong> (si ya tienen mensajes pendientes o
+            responden luego, aparecerán en Por leer). Si duran más de{" "}
+            <strong>6 días sin responder</strong>, se quitan automáticamente de seguimiento.
           </p>
 
           {mensaje && (

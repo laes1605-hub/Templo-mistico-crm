@@ -15,6 +15,8 @@ import {
   elegirAudioAleatorio,
   elegirAudioAleatorioPorGenero,
   normalizarGeneroCliente,
+  obtenerCorteSeguimientoBogotaMs,
+  estaPendienteSeguimientoHoyBogota,
   parseMs,
   type AudioSeguimiento,
   type GeneroCliente,
@@ -35,6 +37,8 @@ export {
   elegirAudioAleatorio,
   elegirAudioAleatorioPorGenero,
   normalizarGeneroCliente,
+  obtenerCorteSeguimientoBogotaMs,
+  estaPendienteSeguimientoHoyBogota,
   type AudioSeguimiento,
   type GeneroCliente,
   type RelojBogota,
@@ -77,6 +81,7 @@ export interface ResultadoCicloSeguimiento {
   eliminados_sin_respuesta: number;
   enviados: number;
   omitidos_ya_enviados_hoy: number;
+  omitidos_ya_revisados_hoy: number;
   omitidos_sin_genero: number;
   omitidos_sin_audio_genero: number;
   fallidos: number;
@@ -137,6 +142,7 @@ export async function ejecutarCicloSeguimiento(opts: {
     eliminados_sin_respuesta: 0,
     enviados: 0,
     omitidos_ya_enviados_hoy: 0,
+    omitidos_ya_revisados_hoy: 0,
     omitidos_sin_genero: 0,
     omitidos_sin_audio_genero: 0,
     fallidos: 0,
@@ -328,6 +334,12 @@ export async function ejecutarCicloSeguimiento(opts: {
       }
     }
 
+    // Enviar únicamente a los clientes que siguen pendientes en "En seguimiento" hoy
+    if (!estaPendienteSeguimientoHoyBogota(cliente, ahora)) {
+      baseResp.omitidos_ya_revisados_hoy++;
+      continue;
+    }
+
     if (!telefono) {
       baseResp.fallidos++;
       baseResp.errores.push(`Cliente ${cliente.id} sin número de WhatsApp válido.`);
@@ -375,7 +387,7 @@ export async function ejecutarCicloSeguimiento(opts: {
       fileMime: audioElegido.mime || "audio/ogg",
       fileName: `saludo_${generoCli}_${audioElegido.slot}.${ext}`,
       cuentaResponsable: cuentaObjetivo,
-      marcarSeguimientoRevisado: false,
+      marcarSeguimientoRevisado: true,
       preservarNoLeidos: true,
     });
 
@@ -389,16 +401,20 @@ export async function ejecutarCicloSeguimiento(opts: {
         fileMime: audioElegido.mime || "audio/ogg",
         fileName: `saludo_${generoCli}_${audioElegido.slot}.${ext}`,
         cuentaResponsable: "evolution",
-        marcarSeguimientoRevisado: false,
+        marcarSeguimientoRevisado: true,
         preservarNoLeidos: true,
       });
     }
 
     if (resEnvio.ok) {
       baseResp.enviados++;
+      const marcaAhora = ahora.toISOString();
       await supabaseAdmin
         .from("clientes")
-        .update({ seguimiento_saludo_enviado_en: ahora.toISOString() })
+        .update({
+          seguimiento_saludo_enviado_en: marcaAhora,
+          seguimiento_revisado_en: marcaAhora,
+        })
         .eq("id", cliente.id);
     } else {
       baseResp.fallidos++;

@@ -83,14 +83,16 @@ docker run --rm -v /root/backups:/backups pgvector/pgvector:pg17 \
 
 ## Paso 4 — Cambiar las variables en Vercel y redesplegar
 
-En **Vercel → Settings → Environment Variables**, actualiza estas **4** variables con los valores del proyecto **NUEVO** (sin tocar las de `MEDIA_S3_*` / R2):
+En **Vercel → Settings → Environment Variables**, actualiza estas **4** variables con los valores del proyecto **NUEVO** (sin tocar las de `MEDIA_S3_*` / R2). En proyectos nuevos de Supabase (donde ya no aparece *Legacy anon*), usa la **Publishable key** (`sb_publishable_...`) y la **Secret key** (`sb_secret_...`) de **Project Settings → API Keys**:
 
 - `NEXT_PUBLIC_SUPABASE_URL`
 - `SUPABASE_URL`
-- `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-- `SUPABASE_SERVICE_ROLE_KEY`
+- `NEXT_PUBLIC_SUPABASE_ANON_KEY` ← **Publishable key** (`sb_publishable_...`) o legacy `anon`
+- `SUPABASE_SERVICE_ROLE_KEY` ← **Secret key** (`sb_secret_...`) o legacy `service_role`
 
 Haz **Redeploy** en Vercel. Tanto el CRM web como la **APK de Android** (que carga `https://templo-mistico-crm.vercel.app`) quedarán apuntando automáticamente al proyecto nuevo.
+
+> Nota: cuando usas `sb_secret_...`, las peticiones REST directas (`sync-chatwoot.ts`, `sync-evolution.ts` y n8n) **no** deben enviar `Authorization: Bearer sb_secret_...` (solo `apikey: sb_secret_...`). El CRM ya omite `Authorization` automáticamente cuando la llave empieza por `sb_`.
 
 ---
 
